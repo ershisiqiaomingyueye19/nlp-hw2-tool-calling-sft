@@ -1,0 +1,25 @@
+schema_version: "0.1.0"
+
+model:
+  base: Qwen/Qwen2.5-0.5B
+  revision: main
+  template_hash: TODO-set-after-preflight
+
+train:
+  train_type: lora
+  lora_rank: 8
+  lora_alpha: 16
+  lora_dropout: 0.05
+  learning_rate: 1.0e-4
+  num_train_epochs: 3
+  per_device_batch_size: 4
+  gradient_accumulation_steps: 4
+  max_length: 4096
+  packing: false
+  torch_dtype: bfloat16
+  loss_scale: default
+
+inference:
+  do_sample: false
+  max_new_tokens: 512
+  batch_size: 8

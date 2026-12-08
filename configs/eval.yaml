@@ -1,0 +1,8 @@
+schema_version: "0.1.0"
+
+eval:
+  # 名称对齐：键为会被模型/参考答案使用的别名，值为规范名。
+  # 命名空间默认会自动去前缀；只有缩写、别名才需要写在这里。
+  aliases: {}
+  numeric_tolerance: 0.0
+  exclude_quick100_from_dev_report: true
