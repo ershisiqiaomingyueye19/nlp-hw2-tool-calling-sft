@@ -1,319 +1,298 @@
-# Qwen2.5-0.5B 工具调用微调（tool-sft）
+# 作业二：Qwen2.5-0.5B 工具调用微调
 
-面向 NLP 课程作业二的可复现实验脚手架：在 `Qwen/Qwen2.5-0.5B` Base 上完成**三阶段**实验——
+在 `Qwen/Qwen2.5-0.5B` 上做课程作业二的三阶段实验：先看原始 Base 在诊断集上的表现，再用 2,000 条初始数据做首次监督微调（剔除 1 条超长调用后为 1,999 条），然后按错误改数据重训，最后在测试集上统一对照。推理和判分自己实现，三阶段共用同一套提示拼接、贪心解码和判分规则。
 
-1. 阶段一：在诊断集上评测原始 Base，定位格式、工具选择、调用次数与参数四类短板；
-2. 阶段二：用 2,000 条初始数据做首次 SFT，对照错例与训练样本，定位数据问题；
-3. 阶段三：围绕明确假设调整数据（H1 负样本、命名空间、分层补样、难例挖掘）后重训，并在最终测试集上统一对照。
+现状：代码与数据管线已跑通（45 个单测全绿，ruff 无告警，两份数据版本已生成），但真实 Base 推理和两次 LoRA 训练还没跑。已有的评测数字只来自 Mock 流程（诊断集 400 条，总体 20%，Irrelevance 100%），不能当实验结果用。
 
-本仓库把**数据、训练、评测**拆成三条独立可测的线，评测器先写单测再跑实验。
+## 1. 作业要求与本仓库的对应
 
-> 重要事实：评测集里 20% 是空答案（无适用工具）。如果只看总体准确率，一个“永远返回 `[]`”的模型也能拿到 20%。因此本项目的判分必须同时看 Irrelevance 与“该调未调”，并按五桶归因。
+| 作业必做 | 本仓库对应 | 关键产物 |
+|---|---|---|
+| 在诊断集上评测原始 Base、分析短板 | 固定贪心推理 + 七类解析边界 + 五类错误判分 | `pred_stage1_dev.jsonl`、`metrics_stage1_dev.json` |
+| 用 2,000 条初始数据首训，定位数据问题 | 阶段二数据版本 + LoRA + 错例回查训练集 | `data/versions/stage2/`、`checkpoints/stage2/` |
+| 围绕假设改数据重训，自写推理判分，test 统一对照 | 阶段三数据版本 + 同 base 同超参 + 三模型对照 | `data/versions/stage3/`、`metrics_*_test.json` |
+| 报告与代码运行说明 | 报告 6–8 页，本 README 作运行说明 | `docs/作业二分工.md`、报告 PDF |
 
----
+作业按实验完成度与分析质量评分：准确率、训练规模和代码复杂度不直接决定成绩。
 
-## 1. 任务事实与方案前提
+## 2. 数据事实
 
 | 观察 | 数字 | 影响 |
 |---|---|---|
-| 训练集空调用 | 2,000 条中 0 条；扩展池 57,758 条中 0 条 | 模型没学过“无工具可用” |
-| 评测空答案 | dev 100/500、test 150/750（20%） | 必须合成负样本 |
-| 候选工具数 | 训练中位 3；dev 68% 只有 1 个候选 | 训练/评测分布错配 |
-| 命名空间 | 训练 0 个带前缀；dev 502/1000 带前缀 | 名称对齐必须单列规则 |
-| 调用次数 | 训练 1–8，含 1 条 52 次异常 | 异常样本要单独处理 |
-| 参数类型 | str / int / list / float / bool / dict | 判分必须保留 JSON 类型 |
+| 初始训练集空调用 | 2,000 条中 0 条；扩展池 57,758 条中 0 条 | 模型没学过"无工具可用"，必须自己造负样本 |
+| 评测空答案 | dev 100/500、test 150/750（各 20%） | 只报总体准确率会被"永远返回 `[]`"刷到 20% |
+| 候选工具数 | 训练中位 3 个；dev/test 68% 只有 1 个候选 | 训练与评测分布不一致，泛化会被高估 |
+| 命名空间 | 训练 0% 带前缀；dev 52.4%、test 52.9% 带前缀 | 名称对不齐会被误判成工具选择错 |
+| 调用次数 | 训练 1–8 次，另有 1 条 52 次（`line_1339`） | 该条目标在 4,096 长度下会被截断，阶段二剔除 |
+| 参数类型 | str / int / list / float / bool / dict / 空值 | 判分必须保留 JSON 类型，不能静默转换 |
+| 重复请求 | 初始集 4 组重复；扩展池 957 组，其中 295 条与训练集重合 | 补样和负样本都要避开，防止重复计分 |
 
-数据审计脚本会把这些数字重新算一遍，输出 `audit.json` / `audit.md`，作为报告“数据处理与统计”一节的素材。
+审计脚本会把这些数字重算一遍，输出 `outputs/audit/audit.json` 和 `audit.md`，直接作为报告"数据处理与统计"一节的素材。
 
-## 2. 目录结构
+## 3. 目录
 
 ```
 assignment2-tool-calling-sft/
 ├── configs/
-│   ├── data.yaml              # 审计与数据构造参数
+│   ├── data.yaml              # 审计与数据构造参数（负样本比例、命名空间概率）
 │   ├── stage1_base.yaml       # Base 推理：固定贪心
 │   ├── stage2_lora.yaml       # 首次 SFT
 │   ├── stage3_lora.yaml       # 改数据后重训（同 base、同超参）
-│   └── eval.yaml              # 名称别名、类型容差
+│   └── eval.yaml              # 别名表、数值容差、quick100 剔除
 ├── data/.gitkeep              # 课程数据包放这里，不入库
 ├── docs/
 │   ├── architecture.md        # 三阶段流程与设计选择
-│   ├── data_contracts.md      # 样本/预测/判分对象字段
-│   ├── evaluation_rules.md    # 七类解析边界、五桶口径、匹配算法
-│   └── division_of_work.md    # A 数据 / B 训练 / C 评测
+│   ├── data_contracts.md      # 样本、预测、判分对象字段
+│   ├── evaluation_rules.md    # 七类解析边界、五类错误、匹配算法
+│   └── 作业二分工.md          # 技术方案与按轮次分工
 ├── src/tool_sft/
-│   ├── schemas.py             # 数据契约与类别/桶定义
+│   ├── schemas.py             # 数据契约与类别定义
 │   ├── config.py              # 配置合并与指纹
-│   ├── cli.py                 # audit/build-data/preflight/train/infer/evaluate
+│   ├── cli.py                 # audit / build-data / preflight / train / infer / evaluate
 │   ├── data/
-│   │   ├── io.py              # JSONL/CSV、消息拆解、benchmark 加载
-│   │   ├── prompt.py          # system/user 提示拼接
-│   │   ├── audit.py           # 缺陷清单 + 分层统计 + 泄漏检查
-│   │   └── build.py           # H1 负样本、命名空间、函数掩码、难例、版本落盘
+│   │   ├── io.py              # JSONL/CSV 读写、benchmark 加载、真实前缀收集
+│   │   ├── prompt.py          # system 与 user 提示拼接
+│   │   ├── audit.py           # 缺陷统计、分布统计、泄漏检查
+│   │   └── build.py           # 负样本、命名空间、函数掩码、分层补样、版本落盘
 │   ├── train/
 │   │   ├── formatting.py      # ChatML、只对 assistant 计 loss、EOS 断言
 │   │   ├── sft.py             # ms-swift 配置生成与同起点断言
-│   │   └── ledger.py          # 七项训练台账
+│   │   └── ledger.py          # 训练记录七项（当前未接 CLI）
 │   ├── inference/generate.py  # 固定贪心推理 / Mock
 │   ├── eval/
-│   │   ├── parser.py          # 七类边界解析器
-│   │   ├── matcher.py         # 名称对齐 + 参数等价 + 二分图匹配
-│   │   ├── scorer.py          # 五桶判分与分类指标
-│   │   └── attribution.py     # 错例归因与训练集同构提示
+│   │   ├── parser.py          # 七类解析边界
+│   │   ├── matcher.py         # 名称对齐、参数等价、二分图匹配
+│   │   ├── scorer.py          # 五类错误判分与分类指标
+│   │   └── attribution.py     # 错例统计与训练集同构提示
 │   └── utils/
-├── scripts/                   # 审计/判分的薄封装
-├── tests/                     # 38 个单元测试
+├── scripts/                   # 审计、判分的薄封装
+├── tests/                     # 45 个单元测试
 ├── .github/workflows/ci.yml
 ├── pyproject.toml
 ├── requirements.txt
 ├── requirements-train.txt
-├── .env.example
-└── LICENSE
+└── .env.example
 ```
 
-## 3. 快速开始
+## 4. 环境与数据
 
-要求 Python 3.10+。核心判分逻辑不依赖 GPU。
+Python 3.10+；判分逻辑不依赖 GPU，训练和真实推理需要。
 
 ```bash
 cd assignment2-tool-calling-sft
 python -m venv .venv
-# Windows: .venv\Scripts\activate
-# macOS/Linux: source .venv/bin/activate
-
 pip install -e ".[dev]"
-
-# 1) 数据路径解析优先级（三选一即可）：
-#    a. 每条命令加 --data-dir <path>（推荐，显式）
-#    b. 设置环境变量 TOOL_SFT_DATA_DIR=<path>
-#    c. 把课程数据包放到 data/student_package
-#    三者都不满足时，自动回退到项目上一级的 ../ziranyuyanchuli/2/作业二_学生发放包-1
-#    目录结构见 data/.gitkeep
-
-# 2) 数据审计（全量约几十秒）
-python -m tool_sft.cli audit --config configs/data.yaml --out outputs/audit
-
-# 3) 构造阶段二/阶段三数据版本
-python -m tool_sft.cli build-data --config configs/data.yaml \
-  --out-dir data/versions --pool-count 1000
-
-# 4) 用 Mock 跑通推理 + 判分（不加载模型）
-python -m tool_sft.cli infer --config configs/stage1_base.yaml \
-  --split dev --mock --out outputs/pred_mock.jsonl
-python -m tool_sft.cli evaluate --config configs/eval.yaml \
-  --pred outputs/pred_mock.jsonl --out outputs/metrics_mock.json
-
-# 5) 单元测试
-pytest
 ```
 
-Mock 会在 dev 上得到 **20% 总体准确率、Irrelevance 100%** 的结果——这正好说明“全返回 `[]` 也能刷高单指标”，所以报告必须分桶。
+课程数据包（`train/`、`benchmark/`）不进仓库，按下面任一方式指过去：
 
-### 使用真实数据包（不复制 117MB）
+- 每条命令加 `--data-dir`（推荐，显式）；
+- 设环境变量 `TOOL_SFT_DATA_DIR`；
+- 放到 `data/student_package/`。
 
-```bash
-# PowerShell：设环境变量
-$env:TOOL_SFT_DATA_DIR="..\ziranyuyanchuli\2\作业二_学生发放包-1"
-python -m tool_sft.cli audit --config configs/data.yaml --out outputs/audit
+在作业二目录下直接运行时用相对路径即可：
 
-# 或每条命令加 --data-dir（显式，优先于环境变量）
-python -m tool_sft.cli audit --config configs/data.yaml \
-  --data-dir "..\ziranyuyanchuli\2\作业二_学生发放包-1" --out outputs/audit
+```powershell
+$env:TOOL_SFT_DATA_DIR = "..\作业二_学生发放包-1"
 ```
 
-> `audit`、`build-data`、`infer`、`evaluate` 都支持 `--data-dir`。不传时按「config.data.root（存在时）→ 环境变量 → 项目上级发放包回退路径」解析，因此默认参数可直接跑通而不会崩溃。
+## 5. 三阶段
 
-## 4. 三阶段流程
-
-### 阶段一：Base 评测
+### 阶段一：评测原始 Base
 
 ```bash
 python -m tool_sft.cli infer --config configs/stage1_base.yaml \
-  --split dev --model Qwen/Qwen2.5-0.5B --out outputs/stage1_dev.jsonl
+  --split dev --data-dir "..\作业二_学生发放包-1" \
+  --model Qwen/Qwen2.5-0.5B --out outputs/pred_stage1_dev.jsonl
+
 python -m tool_sft.cli evaluate --config configs/eval.yaml \
-  --split dev --pred outputs/stage1_dev.jsonl --out outputs/stage1_dev_metrics.json
+  --split dev --data-dir "..\作业二_学生发放包-1" \
+  --pred outputs/pred_stage1_dev.jsonl --out outputs/metrics_stage1_dev.json
 ```
 
-- 主对照**固定贪心**（`do_sample=false`）；采样结果只能单列。
-- Base 可能续写、夹解释、输出残缺 JSON；解析器七类边界决定“格式失败率”，这是阶段一最重要的单一指标。
-- 若采用补全式/少样本提示，必须在报告中说明；`data/prompt.py` 提供 `build_few_shot_messages`。
+- 主对照固定贪心（`do_sample=false`）；采样结果只能单列，不能和贪心混报。
+- Base 常见的是续写、前置解释、代码块、残缺 JSON，这几种都算格式失败，原始输出必须留着。
+- 若改用补全式或 few-shot 提示，要在报告里说明，`data/prompt.py` 提供了 `build_few_shot_messages`。
 
 ### 阶段二：首次 SFT
 
 ```bash
-# 开训前抽检编码后的 token 序列
+# 阶段二版本：1999 条（剔除 52 次调用的 line_1339）；这次同时会写出 stage3，先不补样
+python -m tool_sft.cli build-data --config configs/data.yaml \
+  --data-dir "..\作业二_学生发放包-1" --out-dir data/versions --pool-count 0
+
+# 开训前抽 3 条看编码后的输入、监督范围和结束符
 python -m tool_sft.cli preflight --config configs/stage2_lora.yaml \
   --data data/versions/stage2/train.jsonl --num-samples 3 \
   --out outputs/preflight_stage2.json
 
-# 生成 ms-swift 配置（默认只打印命令；加 --execute 真跑）
-python -m tool_sft.cli train \
-  --config configs/stage2_lora.yaml \
+# 生成训练配置，先打印命令；确认无误再加 --execute
+python -m tool_sft.cli train --config configs/stage2_lora.yaml configs/stage3_lora.yaml \
   --dataset data/versions/stage2/train.jsonl \
-  --output-dir checkpoints/stage2 --stage stage2 \
-  --out outputs/swift_stage2.json
+  --output-dir checkpoints/stage2 --stage stage2 --out outputs/swift_stage2.yaml
 ```
 
-- 只对 assistant 段算 loss，prompt 段 label=`-100`；`preflight` 会断言监督范围与 `<|im_end|>` 位置。
-- 阶段二与阶段三必须从**同一原始 Base** 起步：`assert_same_base` 会检查 `model.base` 与 `revision`。
-- 训练台账七项由 `train/ledger.py` 落盘：训练目标、loss 范围、可训练参数比例、数据规模、轮数、算力、有效 token 数。
+- 只对 assistant 段算 loss，prompt 段 label 为 `-100`；preflight 会断言监督范围和 `<|im_end|>` 位置。
+- 阶段二和阶段三必须从同一原始 Base 起步，`assert_same_base` 检查 `model.base` 与 `revision`。
+- `build-data` 一次写出 stage2 和 stage3 两版；阶段二只用 stage2，`--pool-count 0` 是先不补样，阶段三再按 200 重跑。
 
 ### 阶段三：改数据重训
 
 ```bash
+# 1999 条初始 + 200 条分层补样 + 263 条负样本（12%），去重后 2458 条；工具名按真实前缀加命名空间
 python -m tool_sft.cli build-data --config configs/data.yaml \
-  --out-dir data/versions --pool-count 2000
-# 产出 data/versions/stage3/stage3.jsonl 与 manifest.json
+  --data-dir "..\作业二_学生发放包-1" --out-dir data/versions --pool-count 200
 
-python -m tool_sft.cli train \
-  --config configs/stage2_lora.yaml configs/stage3_lora.yaml \
+python -m tool_sft.cli train --config configs/stage2_lora.yaml configs/stage3_lora.yaml \
   --dataset data/versions/stage3/stage3.jsonl \
-  --output-dir checkpoints/stage3 --stage stage3 \
-  --out outputs/swift_stage3.json --execute
+  --output-dir checkpoints/stage3 --stage stage3 --out outputs/swift_stage3.yaml --execute
 ```
 
-阶段三的数据改动（由 A 线填写假设与依据）：
+阶段三允许的改动只有数据，逐条对应一条假设：
 
-- H1 负样本：取正常样本，删掉唯一正确工具，标签置 `[]`，比例 10–15%；
-- 命名空间：按概率给工具名加真实前缀，同时同步 assistant 目标；
-- 函数掩码：可选消融项，遮蔽函数名迫使模型依赖描述；
-- 分层补样：按“候选工具数 × 调用次数”从扩展池补，避开重复 query 与训练集重合样本；
-- 难例挖掘：只补“工具选错”和“调用次数错”两桶。
+- **负样本**：删掉唯一正确工具、标签置 `[]`，比例 10–15%（默认 12%）；规则先验"被删的工具确实不在候选里"，再人工抽 30 条确认"确实无解"。
+- **命名空间**：按 dev/test 的真实前缀集合加前缀，同步改 assistant 目标；训练加前缀是提升能力，评测去前缀只是判分规则，报告里分开写。
+- **分层补样**：按候选工具数 × 调用次数从扩展池补，避开与训练集重复的 295 条请求。
+- **函数掩码**：可选的消融项，默认关闭；开启后工具名和目标名同步替换。
 
-## 5. 判分口径（必须先看）
+### 终评：test 只跑一次
+
+方案冻结后，三个模型（Base、阶段二、阶段三）在 test 750 条上各跑一次，提示、解码、判分必须完全一致，跑完不再改：
+
+```bash
+python -m tool_sft.cli infer --config configs/stage1_base.yaml --split test \
+  --data-dir "..\作业二_学生发放包-1" --out outputs/pred_stage1_test.jsonl
+python -m tool_sft.cli evaluate --config configs/eval.yaml --split test \
+  --data-dir "..\作业二_学生发放包-1" \
+  --pred outputs/pred_stage1_test.jsonl --out outputs/metrics_stage1_test.json
+```
+
+阶段二、阶段三的 LoRA 权重用 `--adapter` 指过去，base 仍由配置里的 `model.base` 决定：
+
+```bash
+python -m tool_sft.cli infer --config configs/stage2_lora.yaml --split test \
+  --adapter checkpoints/stage2 --out outputs/pred_stage2_test.jsonl
+```
+
+`--adapter` 走 peft 直接挂载，不合并权重；若已导出完整模型目录，也可以用 `--model` 指过去。两种方式都要在报告里写明用的是哪一种。
+
+## 6. 判分口径
 
 完整规则见 [docs/evaluation_rules.md](docs/evaluation_rules.md)。
 
-### 5.1 解析七条边界
+### 6.1 解析七条边界
 
-| 情况 | 正确行为 | 实现 |
-|---|---|---|
-| 前导空白 | 允许 | 跳过空白 |
-| 数组已闭合 | 可早停 | 深度归零即截断 |
-| 前置解释文字 | 不强行提取 | 首个非空字符不是 `[` → 失败 |
-| 代码块包裹 | 不提取 | 以 ``` 开头 → 失败 |
-| 缺右括号 | 不自动补全 | 未闭合 → 失败 |
-| 首个 `]` 就停 | 不允许 | 按括号深度扫描，跳过字符串 |
-| 未输出完整数组 | 格式失败计入总题数 | 计入分母 |
+| 情况 | 行为 |
+|---|---|
+| 前导空白 | 允许，跳过 |
+| 数组已闭合 | 可早停，忽略后面的文字 |
+| 前置解释文字 | 不从解释里抠，第一个非空字符不是 `[` 就判格式失败 |
+| 代码块包裹 | 以三个反引号开头判格式失败 |
+| 缺右括号 | 不自动补全，判格式失败 |
+| 见到第一个 `]` 就停 | 不允许，按括号深度扫描，字符串里的括号跳过 |
+| 没输出完整数组 | 格式失败，仍计入总题数 |
 
-### 5.2 五桶与优先级
+元素必须是对象，且含字符串 `name` 与对象 `arguments`，否则也判格式失败。
+
+### 6.2 五类错误与优先级
 
 ```text
 格式 > 误调用/过拒 > 工具 > 次数 > 参数
 ```
 
-| 桶 | 判定 |
+| 类别 | 判定 |
 |---|---|
 | `format` | 没有完整、合法的 JSON 数组 |
-| `wrong_invocation` | Irrelevance 该空未空；或该调未调 |
-| `tool` | 名称对齐后仍不匹配（含命名空间/别名的剩余差异） |
-| `count` | 并行漏调、多调、重复调用合并 |
-| `param` | 键缺失、值不等价、类型不符 |
+| `wrong_invocation` | 该空没空（过调用），或该调没调（漏调用） |
+| `tool` | 名称对齐后仍对不上 |
+| `count` | 调用次数不一致（并行漏调、多调、重复被合并） |
+| `param` | 名称和次数都对，参数不等价 |
 | `correct` | 全部匹配 |
 
-- 名称对齐：自动去命名空间前缀，大小写无关；额外别名写在 `configs/eval.yaml`。
-- 参数：参考答案里的列表是**可接受值集合**，不是“必须传列表”；比较保留 JSON 类型（`true` ≠ `1`，`"5"` ≠ `5`）。
-- 多调用：二分图最大匹配（Kuhn），顺序无关、重复调用逐一匹配。
-- `[]` 只在“确实无适用工具”时算对；空输出与解析失败都不算正确的无需调用。
+每题只归一个主类，明细可以多标签。`metrics_*.json` 里的 `error_types` 字段就是这几类的计数。
 
-### 5.3 诊断集与测试集
+### 6.3 名称对齐、参数等价、多调用
 
-- 错误分析、改数据、调超参只在诊断集（dev）上做。
-- `quick100_ids.csv` 是调试抽样，正式统计要剔除，避免同一批样本算两遍。
-- 方案冻结后，才对最终测试集跑一次三阶段对照，结果只报不改。
+- 名称：自动去掉命名空间前缀、忽略大小写；缩写和别名写在 `configs/eval.yaml` 的 `aliases` 里。
+- 参数：参考答案里的列表是**可接受值集合**，不是"必须传列表"；比较保留 JSON 类型（`true` ≠ `1`，`"5"` ≠ `5`）；非必填参数允许省略空串。
+- 多调用：二分图最大匹配（Kuhn），顺序无关，重复调用必须逐一匹配，不能合并。
 
-## 6. 数据构造的关键细节
+### 6.4 Irrelevance 的四种情况
 
-- **H1 负样本**：与 Hammer（ICLR 2025）同源；每条负样本用规则复核“被删掉的正确工具确实不在候选里”，有 LLM 时可加语义复核。
-- **难度分层**：剩余工具与 query 有词面重叠 → `partial`（部分相关但不够用，更难）；完全无重叠 → `unrelated`。
-- **比例**：默认 12%，范围 10–15%。低于 5% 学不会，高于 20% 会推高“该调不调”。
-- **必须同时看两个指标**：Irrelevance 准确率与“该调未调”比例，否则“一律返回 `[]`”也能刷分。
-- **命名空间**：训练时加真实前缀是提升能力；评测时去前缀只是判分规则，必须单列。
-- **函数掩码**：作为消融项，默认关闭；开启后工具名与目标名同步替换，保证自洽。
+| 预测 | 参考答案 | 结果 |
+|---|---|---|
+| `[]` | `[]` | 正确 |
+| 有调用 | `[]` | `wrong_invocation`（过调用） |
+| 空输出或解析失败 | `[]` | `format`，不算正确 |
+| `[]` | 有调用 | `wrong_invocation`（漏调用） |
 
-每个数据版本都写 `manifest.json`：版本号、变更说明、样本数、调用/工具数分布、负样本数、SHA-256。
+空输出或解析失败不能算作"正确的无需调用"。
 
-## 7. 输出物
+### 6.5 诊断集、测试集与 quick100
+
+- 错误分析、改数据、调超参只在 dev 上做。
+- `quick100_ids.csv` 是诊断集里的调试抽样，正式统计要剔除（`configs/eval.yaml` 已开 `exclude_quick100_from_dev_report`）。
+- 方案冻结后才跑 test，且只跑一次，结果只报不改。
+- 预测文件没覆盖全部分题时，`evaluate` 会打警告，缺题按格式失败计入，`missing_predictions` 记录缺题数；报告里的总题数要和 dev/test 实际条数对上。
+
+## 7. 产物
 
 | 路径 | 内容 |
 |---|---|
-| `outputs/audit/audit.json` / `audit.md` | 缺陷清单、分层统计、泄漏检查 |
-| `data/versions/stage2/train.jsonl` + `manifest.json` | 阶段二数据版本 |
-| `data/versions/stage3/stage3.jsonl` + `manifest.json` | 阶段三数据版本 |
+| `outputs/audit/audit.json` / `audit.md` | 缺陷统计、分布、泄漏检查 |
+| `data/versions/stage2/train.jsonl` + `manifest.json` | 阶段二数据版本（1999 条） |
+| `data/versions/stage3/stage3.jsonl` + `manifest.json` | 阶段三数据版本（2458 条） |
 | `outputs/preflight_*.json` | 开训前编码抽检 |
-| `outputs/swift_stage*.json` | ms-swift 配置快照（含配置指纹、模板 hash） |
-| `outputs/pred_*.jsonl` | 原始输出 + 解析状态 + 调用 |
-| `outputs/metrics_*.json` | 总体/分类准确率 + 五桶计数 |
-| `outputs/attribution.json` | 错例归因与训练集同构提示 |
-| `outputs/ledger.json` / `ledger.md` | 七项训练台账 |
+| `outputs/swift_stage*.yaml` + `*.meta.json` | 训练配置（只含 ms-swift 认的参数）与旁挂元信息（配置指纹、模板 hash、数据集、输出目录） |
+| `outputs/pred_*.jsonl` | 原始输出 + 解析状态 + 调用数组 |
+| `outputs/metrics_*.json` | 总体与分类准确率、五类错误计数 |
+| `outputs/attribution.json` | 错例统计与训练集同构提示 |
 
-## 8. 三人纵切分工
-
-| 线 | 负责人 | 负责目录 | 独立产出 |
-|---|---|---|---|
-| A 数据 | 待定 | `data/` | 缺陷统计、负样本抽检、阶段三数据版本说明 |
-| B 训练 | 待定 | `train/` | 开训前检查、七项台账、消融表 |
-| C 评测 | 待定 | `eval/` + `inference/` | 七类边界单测、五桶归因、错例对照 |
-
-交叉复核：
-
-- A 造的负样本由 C 抽检“是否真的无解”；
-- B 的台账由 C 核对训练日志；
-- C 的判分器由 A 用 20 条手算样例对一遍。
-
-详见 [docs/division_of_work.md](docs/division_of_work.md)。
-
-## 9. 复现清单
-
-- [ ] 数据包版本与 `manifest.json` 中的 SHA-256 一致；
-- [ ] 三阶段使用同一 `model.base` 与 `revision`；
-- [ ] 推理固定贪心，提示拼接、解码设置、判分规则三阶段一致；
-- [ ] `template_hash` 已由 preflight 回填，并在推理时比对；
-- [ ] 训练台账七项齐全，有效 token 数与日志对得上；
-- [ ] 测试集只跑一次，且未进入训练；
-- [ ] 报告中的每个分数都能由 `outputs/metrics_*.json` 复现；
-- [ ] 不提交 `data/`、`outputs/`、`checkpoints/`、`.env`。
-
-## 10. 当前实现状态
+## 8. 当前实现状态
 
 | 能力 | 状态 |
 |---|---|
-| 数据审计（含 57,758 扩展池） | 已实现，真实包跑通 |
-| H1 负样本 / 命名空间 / 函数掩码 / 分层补样 | 已实现并有单测 |
-| Qwen ChatML 编码与 label mask | 已实现；需 `transformers` 加载真实 tokenizer 才能 preflight |
-| ms-swift 配置生成与同起点断言 | 已实现；`--execute` 需要本机安装 ms-swift |
-| 固定贪心推理 | 已实现（HFGenerator）；无 GPU 时用 `--mock` 跑通流程 |
+| 数据审计（含 57,758 条扩展池） | 已实现，真实数据包跑通 |
+| 负样本 / 命名空间 / 函数掩码 / 分层补样 | 已实现并有单测 |
+| ChatML 编码与 label 掩码 | 已实现；preflight 需要 `transformers` 和真实 tokenizer |
+| ms-swift 配置生成与同起点断言 | 已实现；配置只写 swift 认的参数（YAML），指纹与模板 hash 落在同目录 `.meta.json`；`--execute` 需要本机装 ms-swift |
+| 固定贪心推理 | 已实现（`HFGenerator`）；无 GPU 时用 `--mock` 跑流程 |
 | 七类解析边界 | 已实现，10 个单测覆盖 |
-| 五桶判分与二分图匹配 | 已实现，真实 dev 500 条跑通 |
-| 错例归因 | 已实现（桶频次 + 训练集 query 同构提示） |
-| 数据泄漏 n-gram 检查 | 目前只做 query 精确重合；n-gram 留 TODO |
-| 约束解码、DPO/RFT | 未实现，作为后续加分项 |
+| 五类错误判分与二分图匹配 | 已实现，Mock dev 400 条跑通 |
+| 错例统计 | 已实现（类别频次 + 训练集 query 同构提示） |
+| 训练记录七项 | 有 `train/ledger.py`，但还没接进 CLI |
+| 真实训练与真实推理 | **未执行**，仓库里没有权重，也没有真实预测文件 |
+| adapter 推理 | 已实现（`infer --adapter`，peft 挂载） |
+| 数据泄漏 n-gram 检查 | 只做 query 精确重合，n-gram 待补 |
 
-## 11. GitHub 协作规范
+## 9. 复现清单
 
-- `main` 只接受 PR；分支用 `feat/a-data-*`、`feat/b-train-*`、`feat/c-eval-*`。
-- 提交前必须跑：`pytest`、`ruff check src tests`、`python -m tool_sft.cli evaluate --pred ...` 的 Mock 流程。
-- 判分器任何改动都必须先补单测；七类边界一条不能少。
-- 数据版本、判分规则、解码设置的变更都要在 PR 描述中写“改了什么、为什么、影响哪些指标”。
-- **禁止提交**课程数据包、模型权重、checkpoint、`outputs/`、API key。
+- [ ] 数据包版本与 `manifest.json` 的 sha256 对得上；
+- [ ] 三阶段的推理都用同一 `model.base` 与 `revision`，阶段二/三从同一原始 Base 起步；
+- [ ] 提示拼接、解码设置、判分规则三阶段完全一致，配置指纹可对比；
+- [ ] preflight 的 `template_hash` 已回填，推理时比对了模板；
+- [ ] 训练记录七项齐全，有效 token 数与日志一致；
+- [ ] dev 统计已剔除 quick100，并写明剔除条数；
+- [ ] test 只跑一次，有运行时间；
+- [ ] 报告里的每个分数都能在 `outputs/metrics_*.json` 里找到；
+- [ ] 不提交 `data/`、`outputs/`、`checkpoints/`、`.env`。
 
-## 12. 后续路线
+## 10. 分工
 
-1. C：n-gram 数据泄漏检查；quick100 剔除开关接入报告。
-2. B：LoRA 秩 / 学习率 / epoch 对照与 3 个种子；全参 vs LoRA 对照。
-3. A：负样本比例 5/10/15/30 四档扫描，同时报 Irrelevance 与“该调未调”。
-4. C：与 BFCL 官方 parser 交叉判分，列出两套口径差异。
-5. 全员：Instruct 对照、约束解码对照；有余力再做 DPO/RFT。
+分工按实验轮次安排：阶段一、阶段二、阶段三、终评各有一名负责人，负责该轮的完整流程；代码统一维护，改动需由另一名成员复跑 dev 全流程。数据事实、审计、训练与判分的技术方案分析也收在同一文件：[docs/作业二分工.md](docs/作业二分工.md)。
 
-## 13. 参考
+## 11. 参考
 
 - Qwen2.5-0.5B：https://huggingface.co/Qwen/Qwen2.5-0.5B
 - xLAM Function Calling 60K：https://huggingface.co/datasets/Salesforce/xlam-function-calling-60k
 - BFCL：https://github.com/ShishirPatil/gorilla/tree/main/berkeley-function-call-leaderboard
-- ms-swift：https://swift.readthedocs.io/zh-cn/latest/
-- Hammer（ICLR 2025）：负样本与 function masking 的同源实验
+- ms-swift 文档：https://swift.readthedocs.io/zh-cn/latest/
+- Hammer（ICLR 2025）：负样本与函数掩蔽的同源实验
 - APIGen / ToolACE：数据合成与多层校验
 
-## 14. 许可
+## 12. 许可
 
 MIT，见 [LICENSE](LICENSE)。课程数据包版权归课程与原始数据集所有，本仓库不重新分发。
+
+
+

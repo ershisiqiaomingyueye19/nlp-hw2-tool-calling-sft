@@ -41,7 +41,7 @@
 | `sample_id` | 题目 |
 | `category` | 五类之一 |
 | `correct` | 整题是否正确 |
-| `bucket` | correct / format / wrong_invocation / tool / count / param |
+| `error_type` | correct / format / wrong_invocation / tool / count / param |
 | `detail` | 细分原因 |
 | `gt_count` / `pred_count` | 调用数 |
 
@@ -69,7 +69,7 @@
 - `config_fingerprint`（配置哈希）；
 - `template_hash`（模板版本/hash）。
 
-## 7. 训练台账七项
+## 7. 训练记录七项
 
 `train/ledger.py` 输出：
 
@@ -85,7 +85,7 @@
 
 | 字段 | 说明 |
 |---|---|
-| `bucket` | 五桶之一 |
+| `error_type` | 五类错误之一；`correct` 表示无错 |
 | `count` | 频次 |
 | `examples[].sample_id` | 典型样本 |
 | `examples[].query` | 用于人工回查 |
@@ -98,3 +98,4 @@
 - benchmark 题目与答案必须按 id 一一对应；
 - 预测必须保留 `raw_output`，不得只存解析结果；
 - 所有数据版本必须带 manifest，缺字段不得进入训练。
+

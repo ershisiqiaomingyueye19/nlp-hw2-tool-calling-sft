@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 from ..utils.text import strip_namespace
 
@@ -58,9 +59,8 @@ def call_matches(
             return False
         if not argument_matches(pred_args[key], accepted, numeric_tolerance):
             return False
-    if set(pred_args) - set(gt_args):
-        return False  # 多传参数视为不等价
-    return True
+    # 多传参数视为不等价
+    return not set(pred_args) - set(gt_args)
 
 
 def maximum_matching(
@@ -108,3 +108,4 @@ def match_report(
         name_matched=maximum_matching(pred_calls, gt_calls, name_edge),
         full_matched=maximum_matching(pred_calls, gt_calls, full_edge),
     )
+

@@ -12,19 +12,19 @@
 | 4 | 代码块包裹 | 不提取 | 以 ``` 开头 → `code_fence` |
 | 5 | 缺右括号 | 不自动补全 | 未闭合 → `unclosed_array` |
 | 6 | 首个 `]` 就停 | 不允许 | 按括号深度扫描，字符串内括号忽略 |
-| 7 | 未输出完整数组 | 格式失败并计入总题数 | `format` 桶 |
+| 7 | 未输出完整数组 | 格式失败并计入总题数 | `format` 类 |
 
 补充：数组元素必须是对象，且含字符串 `name` 与对象 `arguments`；否则 `call_missing_name_or_arguments`。
 
 解析器只截取“开头的完整数组”，不会在解释文字或代码块中搜索。
 
-## 2. 五桶与优先级
+## 2. 五类错误与优先级
 
 ```text
 格式 > 误调用/过拒 > 工具 > 次数 > 参数
 ```
 
-| 桶 | 条件 | 示例 |
+| 错误类别 | 条件 | 示例 |
 |---|---|---|
 | `format` | 无完整合法 JSON 数组 | 空输出、解释开头、代码块、缺括号 |
 | `wrong_invocation` | Irrelevance 该空未空；或该调未调 | 空答案题返回了调用；应调用却返回 `[]` |
@@ -33,7 +33,7 @@
 | `param` | 名称与次数都对，参数不等价 | 键缺失、值不同、类型不同 |
 | `correct` | 全部匹配 | — |
 
-每条只归一个主桶；明细可多标签。实现见 `eval/scorer.py`。
+每条只归一个主类别；明细可多标签。实现见 `eval/scorer.py`。
 
 ## 3. 名称对齐
 
@@ -81,11 +81,13 @@
 
 - 总体准确率；
 - 五个类别（Simple / Multiple / Parallel / Parallel Multiple / Irrelevance）的分项准确率；
-- 五桶计数与占比；
+- 五类错误计数与占比；
 - 每类 P/R 与混淆矩阵（扩展项）；
 - 多种子均值 ± 标准差（扩展项）。
 
 `quick100_ids.csv` 是诊断集内的调试抽样，正式统计要剔除；测试集只跑一次。
+
+`metrics_*.json` 里类别计数写在 `error_types`，总体块记录 `quick100_count` 与 `missing_predictions`：预测文件没覆盖全部分题时，缺题按 `format` 计入，`missing_predictions` 记录缺题数，防止把没跑完读成全错。
 
 ## 8. 单元测试清单
 
@@ -93,5 +95,7 @@
 |---|---|
 | `test_parser.py` | 七类边界 + 嵌套数组 + 字符串内括号 + 空数组 |
 | `test_matcher.py` | 命名空间、别名、可接受值、类型、可省略参数、乱序、重复调用 |
-| `test_scorer.py` | 五桶判定、优先级、Irrelevance 语义、数据集指标 |
+| `test_scorer.py` | 五类错误判定、优先级、Irrelevance 语义、数据集指标 |
+| `test_build.py` | 负样本、命名空间概率 0/1、函数掩码、分层补样、去重、版本落盘 |
+| `test_sft.py` | 训练配置只含框架认识的键、元信息旁挂、同 base 断言 |
 | `test_pipeline.py` | Mock 推理 → 解析 → 保存/加载 |

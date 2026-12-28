@@ -56,7 +56,7 @@ class ScoreResult:
     sample_id: str
     category: str
     correct: bool
-    bucket: str
+    error_type: str
     detail: str = ""
     gt_count: int = 0
     pred_count: int = 0
@@ -79,7 +79,7 @@ class DataManifest:
         return asdict(self)
 
 
-BUCKETS: tuple[str, ...] = (
+ERROR_TYPES: tuple[str, ...] = (
     "correct",
     "format",
     "wrong_invocation",

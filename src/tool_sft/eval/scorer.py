@@ -1,4 +1,4 @@
-"""五桶判分：格式 > 误调用/过拒 > 工具 > 次数 > 参数。"""
+"""五类错误判分：格式 > 误调用/过拒 > 工具 > 次数 > 参数。"""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ def score_one(
             sample_id=item.sample_id,
             category=item.category,
             correct=False,
-            bucket="format",
+            error_type="format",
             detail=(prediction.error if prediction else "missing_prediction"),
             gt_count=len(item.ground_truth),
         )
@@ -81,7 +81,7 @@ def score_dataset(
             "accuracy": round(correct / len(subset), 4) if subset else 0.0,
         }
 
-    buckets = Counter(r.bucket for r in results)
+    errors = Counter(r.error_type for r in results)
     correct_total = sum(1 for r in results if r.correct)
     return {
         "overall": {
@@ -90,6 +90,7 @@ def score_dataset(
             "accuracy": round(correct_total / len(results), 4) if results else 0.0,
         },
         "per_category": per_category,
-        "buckets": {bucket: buckets.get(bucket, 0) for bucket in ("correct", "format", "wrong_invocation", "tool", "count", "param")},
+        "error_types": {name: errors.get(name, 0) for name in ("correct", "format", "wrong_invocation", "tool", "count", "param")},
         "results": [r.to_dict() for r in results],
     }
+

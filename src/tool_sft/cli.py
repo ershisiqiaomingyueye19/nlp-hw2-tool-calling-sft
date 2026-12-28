@@ -21,7 +21,7 @@ from .eval.matcher import AliasTable
 from .eval.scorer import score_dataset
 from .inference.generate import HFGenerator, MockGenerator, load_predictions, run_inference, save_predictions
 from .train.formatting import preflight_check
-from .train.sft import assert_same_base, run_swift, write_swift_config
+from .train.sft import assert_same_base, meta_path, run_swift, write_swift_config
 from .utils.logging import setup_logging
 
 
@@ -59,6 +59,8 @@ def _cmd_build(args: argparse.Namespace) -> int:
         pool_count=args.pool_count,
         seed=int(config.get("data.seed", 42)),
         use_namespaces=bool(config.get("build.use_namespaces", True)),
+        namespace_prob=float(config.get("build.namespace_prob", 0.5)),
+        mask_prob=float(config.get("build.mask_prob", 0.0)),
         max_call_count=max_call_count,
         prefixes=real_prefixes,
     )
@@ -94,7 +96,18 @@ def _cmd_train(args: argparse.Namespace) -> int:
     config = configs[0]
     path = write_swift_config(config, args.dataset, args.output_dir, args.stage, args.out)
     code = run_swift(path, execute=args.execute)
-    print(json.dumps({"swift_config": str(path), "execute": args.execute, "exit_code": code}, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {
+                "swift_config": str(path),
+                "meta": str(meta_path(path)),
+                "execute": args.execute,
+                "exit_code": code,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return code
 
 
@@ -111,6 +124,7 @@ def _cmd_infer(args: argparse.Namespace) -> int:
             args.model or config.get("model.base"),
             max_new_tokens=int(config.get("inference.max_new_tokens", 512)),
             batch_size=int(config.get("inference.batch_size", 8)),
+            adapter_path=args.adapter or None,
         )
     predictions = run_inference(items, generator)
     save_predictions(predictions, args.out)
@@ -136,6 +150,13 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
     excluded = sorted(quick100 & {p.sample_id for p in predictions}) if exclude else []
     metrics["overall"]["quick100_excluded"] = int(exclude)
     metrics["overall"]["quick100_count"] = len(excluded)
+    # 预测文件不全时，缺的题会被判成格式失败；覆盖率写进指标，避免把“没跑完”读成“全错”
+    pred_ids = {p.sample_id for p in predictions}
+    metrics["overall"]["missing_predictions"] = sum(1 for item in items if item.sample_id not in pred_ids)
+    if metrics["overall"]["missing_predictions"]:
+        print(
+            f"警告：{metrics['overall']['missing_predictions']}/{len(items)} 条没有预测，已按格式失败计入"
+        )
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -150,7 +171,7 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
     (out.parent / "attribution.json").write_text(
         json.dumps(attribution, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    print(json.dumps({"overall": metrics["overall"], "per_category": metrics["per_category"], "buckets": metrics["buckets"]}, ensure_ascii=False, indent=2))
+    print(json.dumps({"overall": metrics["overall"], "per_category": metrics["per_category"], "error_types": metrics["error_types"]}, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -186,7 +207,7 @@ def main(argv: list[str] | None = None) -> int:
     train_parser.add_argument("--dataset", required=True)
     train_parser.add_argument("--output-dir", required=True)
     train_parser.add_argument("--stage", default="stage2")
-    train_parser.add_argument("--out", default="outputs/swift_config.json")
+    train_parser.add_argument("--out", default="outputs/swift_config.yaml", help="ms-swift 配置（YAML）；同目录另写一份 .meta.json 记录指纹与模板 hash")
     train_parser.add_argument("--execute", action="store_true")
     train_parser.set_defaults(func=_cmd_train)
 
@@ -195,12 +216,13 @@ def main(argv: list[str] | None = None) -> int:
     infer_parser.add_argument("--data-dir", default="")
     infer_parser.add_argument("--split", default="dev", choices=["dev", "test"])
     infer_parser.add_argument("--model", default="")
+    infer_parser.add_argument("--adapter", default="", help="LoRA adapter 目录；与 --model 同时给出时加载到该 base 上")
     infer_parser.add_argument("--limit", type=int, default=0)
     infer_parser.add_argument("--mock", action="store_true")
     infer_parser.add_argument("--out", required=True)
     infer_parser.set_defaults(func=_cmd_infer)
 
-    eval_parser = sub.add_parser("evaluate", help="按五桶口径判分")
+    eval_parser = sub.add_parser("evaluate", help="按五类错误判分")
     eval_parser.add_argument("--config", default="configs/eval.yaml")
     eval_parser.add_argument("--data-dir", default="")
     eval_parser.add_argument("--split", default="dev", choices=["dev", "test"])
@@ -214,3 +236,5 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+

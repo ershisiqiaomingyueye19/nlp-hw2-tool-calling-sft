@@ -8,9 +8,9 @@ from typing import Protocol
 
 from ..data.io import write_jsonl
 from ..data.prompt import build_messages
+from ..eval.parser import parse_prediction
 from ..schemas import BenchmarkItem, Prediction
 from ..train.formatting import render_chat
-from ..eval.parser import parse_prediction
 
 
 class Generator(Protocol):
@@ -31,6 +31,7 @@ class HFGenerator:
         max_new_tokens: int = 512,
         batch_size: int = 8,
         device: str = "auto",
+        adapter_path: str | None = None,
     ) -> None:
         try:
             import torch
@@ -50,6 +51,13 @@ class HFGenerator:
             device_map=device,
             trust_remote_code=True,
         )
+        if adapter_path:
+            # 直接挂 adapter，不必先合并权重；合并会额外占一份磁盘。
+            try:
+                from peft import PeftModel
+            except ImportError as exc:  # pragma: no cover
+                raise RuntimeError("加载 adapter 需要 peft：pip install -r requirements-train.txt") from exc
+            self.model = PeftModel.from_pretrained(self.model, adapter_path)
         self.model.eval()
         self.max_new_tokens = max_new_tokens
         self.batch_size = batch_size

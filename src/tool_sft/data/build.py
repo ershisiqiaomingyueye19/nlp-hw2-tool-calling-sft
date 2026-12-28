@@ -7,8 +7,9 @@ import json
 import random
 import re
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from ..schemas import ToolSample
 from .io import collect_real_prefixes, write_jsonl
@@ -213,24 +214,24 @@ def select_pool_samples(pool: list[ToolSample], count: int, seed: int = 42) -> l
     if count <= 0:
         return []
     rng = random.Random(seed)
-    buckets: dict[tuple[int, int], list[ToolSample]] = {}
+    strata: dict[tuple[int, int], list[ToolSample]] = {}
     for sample in pool:
         key = (min(len(sample.target_calls), 5), min(len(sample.tools), 5))
-        buckets.setdefault(key, []).append(sample)
-    for bucket in buckets.values():
-        rng.shuffle(bucket)
+        strata.setdefault(key, []).append(sample)
+    for group in strata.values():
+        rng.shuffle(group)
 
     selected: list[ToolSample] = []
-    while len(selected) < count and buckets:
+    while len(selected) < count and strata:
         # 轮流从各格子取，避免单一分布主导
-        for key in sorted(buckets, key=lambda k: (-k[0], -k[1])):
+        for key in sorted(strata, key=lambda k: (-k[0], -k[1])):
             if len(selected) >= count:
                 break
-            bucket = buckets[key]
-            if bucket:
-                selected.append(bucket.pop())
-            if not bucket:
-                buckets.pop(key, None)
+            group = strata[key]
+            if group:
+                selected.append(group.pop())
+            if not group:
+                strata.pop(key, None)
     return selected
 
 
@@ -302,6 +303,8 @@ def build_stage3(
     pool_count: int = 1000,
     seed: int = 42,
     use_namespaces: bool = True,
+    namespace_prob: float = 0.5,
+    mask_prob: float = 0.0,
     max_call_count: int = 10,
     negative_llm: Callable[[str], str] | None = None,
     prefixes: tuple[str, ...] | None = None,
@@ -314,7 +317,7 @@ def build_stage3(
     namespaced_prefixes(data_dir) 让训练前缀贴近评测集真实分布。
     """
     rng = random.Random(seed)
-    # 阶段三先剔除异常调用样本；阶段二保留原样，作为对照基线的一部分。
+    # 阶段三与阶段二同样先剔除异常调用样本，保证两版起点一致。
     initial = [s for s in initial if len(s.target_calls) <= max_call_count]
     pool = [s for s in pool if len(s.target_calls) <= max_call_count]
     selected_pool = select_pool_samples(pool, pool_count, seed=seed)
@@ -331,12 +334,15 @@ def build_stage3(
     combined = dedup_samples([*initial, *selected_pool, *negatives])
     if use_namespaces:
         active_prefixes = prefixes if prefixes else DEFAULT_PREFIXES
-        combined = add_namespaces(combined, prefix_prob=0.5, seed=seed, prefixes=active_prefixes)
+        combined = add_namespaces(combined, prefix_prob=namespace_prob, seed=seed, prefixes=active_prefixes)
+    # 函数掩码是消融项：mask_prob=0 时不进入主数据版本
+    if mask_prob > 0:
+        combined = mask_function_names(combined, mask_prob=mask_prob, seed=seed)
     rng.shuffle(combined)
     verified = sum(1 for s in negatives if s.meta.get("verify", "").startswith("llm=YES"))
     notes = (
         f"initial={len(initial)}, pool_added={len(selected_pool)}, negatives={len(negatives)}, "
-        f"negative_ratio={negative_ratio}, namespace={use_namespaces}, "
+        f"negative_ratio={negative_ratio}, namespace={use_namespaces}/{namespace_prob}, mask={mask_prob}, "
         f"negative_llm_confirmed={verified}"
     )
     manifest = write_dataset(combined, Path(out_dir) / "stage3.jsonl", "stage3", notes)
@@ -349,3 +355,6 @@ def build_stage3(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     return manifest
+
+
+

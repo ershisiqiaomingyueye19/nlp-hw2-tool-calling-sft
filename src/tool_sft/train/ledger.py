@@ -1,4 +1,4 @@
-"""训练台账七项：目标、loss 范围、可训练比例、数据规模、轮数、算力、有效 token。"""
+"""训练记录七项：目标、loss 范围、可训练比例、数据规模、轮数、算力、有效 token。"""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ def write_ledger(ledger: dict[str, Any], out_dir: str | Path) -> None:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     (out / "ledger.json").write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8")
-    lines = ["# 训练台账", ""]
+    lines = ["# 训练记录", ""]
     for key, value in ledger.items():
         lines.append(f"- **{key}**：{value}")
     (out / "ledger.md").write_text("\n".join(lines) + "\n", encoding="utf-8")

@@ -24,7 +24,7 @@ def test_correct_call():
     item = _item([_call("f", x=[1])])
     result = score_one(item, _pred([_call("f", x=1)]))
     assert result.correct
-    assert result.bucket == "correct"
+    assert result.error_type == "correct"
 
 
 def test_reordered_calls_are_correct():
@@ -36,47 +36,47 @@ def test_reordered_calls_are_correct():
 def test_irrelevance_empty_is_correct():
     result = score_one(_item([]), _pred([]))
     assert result.correct
-    assert result.bucket == "correct"
+    assert result.error_type == "correct"
 
 
 def test_irrelevance_with_call_is_wrong_invocation():
     result = score_one(_item([]), _pred([_call("f", x=1)]))
     assert not result.correct
-    assert result.bucket == "wrong_invocation"
+    assert result.error_type == "wrong_invocation"
 
 
 def test_format_failure_is_not_correct_irrelevance():
     result = score_one(_item([]), _pred([], status="format_error"))
     assert not result.correct
-    assert result.bucket == "format"
+    assert result.error_type == "format"
 
 
 def test_missing_call_is_wrong_invocation():
     result = score_one(_item([_call("f", x=[1])]), _pred([]))
-    assert result.bucket == "wrong_invocation"
+    assert result.error_type == "wrong_invocation"
 
 
 def test_unknown_tool_is_tool_error():
     result = score_one(_item([_call("f", x=[1])]), _pred([_call("g", x=1)]))
-    assert result.bucket == "tool"
+    assert result.error_type == "tool"
 
 
 def test_extra_duplicate_call_is_count_error():
     item = _item([_call("f", x=[1]), _call("f", x=[2])])
     result = score_one(item, _pred([_call("f", x=1), _call("f", x=2), _call("f", x=2)]))
-    assert result.bucket == "count"
+    assert result.error_type == "count"
 
 
 def test_argument_mismatch_is_param_error():
     item = _item([_call("f", x=[1])])
     result = score_one(item, _pred([_call("f", x=2)]))
-    assert result.bucket == "param"
+    assert result.error_type == "param"
 
 
 def test_unknown_tool_has_priority_over_count():
     item = _item([_call("f", x=[1])])
     result = score_one(item, _pred([_call("g", x=1), _call("h", x=2)]))
-    assert result.bucket == "tool"
+    assert result.error_type == "tool"
 
 
 def test_dataset_metrics():
@@ -91,3 +91,4 @@ def test_dataset_metrics():
     metrics = score_dataset(items, predictions)
     assert metrics["overall"]["accuracy"] == 1.0
     assert metrics["per_category"]["simple"]["correct"] == 1
+

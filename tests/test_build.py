@@ -2,6 +2,7 @@ import json
 
 from tool_sft.data.build import (
     add_namespaces,
+    build_stage3,
     dedup_samples,
     make_negative_samples,
     mask_function_names,
@@ -70,3 +71,31 @@ def test_write_dataset_and_reload(tmp_path):
     assert path.exists()
     reloaded = load_training(path)
     assert reloaded[0].query == "please do f with 1"
+
+
+def _stage3(tmp_path, **kwargs):
+    initial = [_sample(i) for i in (1, 2, 3)]
+    return build_stage3(initial, [], tmp_path / "stage3", seed=7, **kwargs)
+
+
+def test_stage3_namespace_prob_zero_keeps_names(tmp_path):
+    manifest = _stage3(tmp_path, namespace_prob=0.0)
+    rows = load_training(tmp_path / "stage3" / "stage3.jsonl")
+    for sample in rows:
+        assert all("." not in tool["name"] for tool in sample.tools)
+    assert "namespace=True/0.0" in manifest["notes"]
+
+
+def test_stage3_namespace_prob_one_prefixes_everything(tmp_path):
+    _stage3(tmp_path, namespace_prob=1.0)
+    rows = load_training(tmp_path / "stage3" / "stage3.jsonl")
+    for sample in rows:
+        assert all("." in tool["name"] for tool in sample.tools)
+
+
+def test_stage3_mask_ablation_rewrites_names(tmp_path):
+    _stage3(tmp_path, namespace_prob=0.0, mask_prob=1.0)
+    rows = load_training(tmp_path / "stage3" / "stage3.jsonl")
+    assert rows[0].tools[0]["name"].startswith("function_")
+
+

@@ -60,7 +60,7 @@ def parse_user_content(content: str) -> tuple[list[dict[str, Any]], str]:
     tools_text, query = rest.rsplit(REQUEST_SEP, 1)
     tools = json.loads(tools_text)
     if not isinstance(tools, list):
-        raise ValueError("工具定义必须是数组")
+        raise TypeError("工具定义必须是数组")
     return tools, query
 
 
@@ -72,14 +72,14 @@ def sample_parts(sample: dict[str, Any]) -> tuple[str, list[dict[str, Any]], str
     tools, query = parse_user_content(user)
     target = json.loads(assistant) if assistant else []
     if not isinstance(target, list):
-        raise ValueError("assistant 目标必须是数组")
+        raise TypeError("assistant 目标必须是数组")
     return system, tools, query, target
 
 
 def load_training(path: str | Path, version: str = "raw") -> list[ToolSample]:
     samples: list[ToolSample] = []
     for index, row in enumerate(read_jsonl(path)):
-        system, tools, query, target = sample_parts(row)
+        _system, tools, query, target = sample_parts(row)
         samples.append(
             ToolSample(
                 sample_id=f"line_{index + 1}",
@@ -160,5 +160,5 @@ def write_jsonl(path: str | Path, rows: list[dict[str, Any]]) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
-        for row in rows:
-            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        handle.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+

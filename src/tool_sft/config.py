@@ -24,9 +24,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "negative_ratio": 0.12,
         "namespace_prob": 0.5,
         "mask_prob": 0.0,
+        "use_namespaces": True,
         "max_call_count": 10,
         "dedup_queries": True,
-        "verify_negatives": True,
     },
     "model": {
         "base": "Qwen/Qwen2.5-0.5B",
@@ -103,3 +103,4 @@ def load_config(path: str | Path | None = None) -> Config:
             raise ValueError(f"配置文件必须是 YAML 对象: {path}")
         override = loaded
     return Config(data=_deep_merge(DEFAULT_CONFIG, override), path=Path(path) if path else None)
+

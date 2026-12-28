@@ -165,10 +165,14 @@ def format_report(stats: dict[str, Any]) -> str:
             f"- 候选工具数中位：{block['tool_count_median']}",
             f"- 带命名空间样本比例：{block['namespace_sample_ratio']}",
             f"- 参数类型分布：{block['param_types']}",
-            f"- 重复 query（精确）：{block['duplicate_query_groups_exact']} 组"
-            f"（多出 {block['duplicate_query_extra_exact']} 条）",
-            f"- 重复 query（大小写/空白归一化）：{block['duplicate_query_groups']} 组"
-            f"（多出 {block['duplicate_query_extra']} 条）",
+            (
+                f"- 重复 query（精确）：{block['duplicate_query_groups_exact']} 组"
+                f"（多出 {block['duplicate_query_extra_exact']} 条）"
+            ),
+            (
+                f"- 重复 query（大小写/空白归一化）：{block['duplicate_query_groups']} 组"
+                f"（多出 {block['duplicate_query_extra']} 条）"
+            ),
             f"- 异常样本（调用 > {stats.get('max_call_count', 10)}）：{block['anomaly_ids']}",
             "",
         ]

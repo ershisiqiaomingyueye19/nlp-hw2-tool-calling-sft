@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tool-sft"
 version = "0.1.0"
-description = "Qwen2.5-0.5B 工具调用三阶段微调：数据审计、训练、推理与五桶判分"
+description = "Qwen2.5-0.5B 工具调用三阶段微调：数据审计、训练、推理与五类错误判分"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -33,3 +33,4 @@ addopts = "-q"
 [tool.ruff]
 line-length = 115
 target-version = "py310"
+

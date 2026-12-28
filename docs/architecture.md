@@ -22,8 +22,8 @@ benchmark/test_questions+answers ──► 方案冻结后统一评测 ◄──
 | 线 | 目录 | 输入 | 输出 |
 |---|---|---|---|
 | A 数据 | `data/` | 三个训练文件 + 扩展池 | 缺陷清单、stage2/stage3 数据版本、负样本抽检 |
-| B 训练 | `train/` | 数据版本 + Base 路径 | 配置快照、检查点、七项台账 |
-| C 评测 | `eval/` + `inference/` | 模型/预测 + dev/test | 预测 JSONL、五桶指标、归因表 |
+| B 训练 | `train/` | 数据版本 + Base 路径 | 配置快照、检查点、训练记录七项 |
+| C 评测 | `eval/` + `inference/` | 模型/预测 + dev/test | 预测 JSONL、五类错误指标、归因表 |
 
 接口对象见 `docs/data_contracts.md`。
 
@@ -57,9 +57,9 @@ benchmark/test_questions+answers ──► 方案冻结后统一评测 ◄──
 
 ## 5. 阶段二：首次 SFT
 
-- 数据：`initial_train.jsonl` 2,000 条。
-- 训练：LoRA（默认 rank 8），只对 assistant 段计 loss，EOS 断言。
-- 评测：同一套 dev 判分，产出五桶指标。
+- 数据：`initial_train.jsonl` 2,000 条，剔除 1 条 52 次调用的 `line_1339`（目标在 4,096 长度下被截断）后 1,999 条，剔除原因写进 `manifest.json`。
+- 训练：LoRA（默认 rank 8），只对 assistant 段计 loss，EOS 断言；给 ms-swift 的配置只含框架认识的参数，配置指纹与模板 hash 另存 `.meta.json`。
+- 评测：同一套 dev 判分，产出五类错误指标。
 - 分析：抽 10–20 条典型错例，回查训练集是否有同构样本、是否有冲突标签。
 
 ## 6. 阶段三：改数据重训
@@ -77,14 +77,14 @@ benchmark/test_questions+answers ──► 方案冻结后统一评测 ◄──
 
 | 失败 | 处理 |
 |---|---|
-| Base 输出无法解析 | 计入 `format` 桶；保留原始输出 |
+| Base 输出无法解析 | 计入 `format` 类；保留原始输出 |
 | 模型返回 `[]` 但应有调用 | `wrong_invocation`（该调未调） |
 | 模型调用但参考答案为空 | `wrong_invocation`（过拒的反面：误调用） |
 | 工具名只差命名空间 | 自动去前缀后匹配；别名表兜底 |
-| 参数类型不同 | `param` 桶，不做静默强转 |
+| 参数类型不同 | `param` 类，不做静默强转 |
 | 多调用顺序不同 | 二分图匹配后仍可判对 |
 | quick100 被重复统计 | 正式报告剔除 quick100 |
 
 ## 8. 留痕
 
-每次运行至少保留：配置指纹、数据版本 manifest、原始输出、解析状态、五桶结果、错例归因。任何“看了测试集又回头改”的改动，必须在报告中写明改了什么、为什么。
+每次运行至少保留：配置指纹、数据版本 manifest、原始输出、解析状态、各类错误计数、错例归因。任何“看了测试集又回头改”的改动，必须在报告中写明改了什么、为什么。

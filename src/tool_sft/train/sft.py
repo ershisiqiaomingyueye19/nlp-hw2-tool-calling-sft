@@ -1,4 +1,9 @@
-"""ms-swift 配置生成与三阶段同起点断言。"""
+"""ms-swift 配置生成与三阶段同起点断言。
+
+ms-swift 的 `--config` 只接受它自己的训练参数；配置指纹、模板 hash、阶段名这类
+用于复现与比对的字段不能混进同一个文件，否则会被当成未知参数拒绝。这里把两部分
+分开写：`*.yaml` 给 swift，`*.meta.json` 留给报告和复核。
+"""
 
 from __future__ import annotations
 
@@ -7,7 +12,29 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from ..config import Config
+
+# ms-swift sft 认识的参数；新增字段先确认框架支持，再放进来。
+SWIFT_KEYS: tuple[str, ...] = (
+    "model",
+    "model_revision",
+    "train_type",
+    "dataset",
+    "output_dir",
+    "num_train_epochs",
+    "learning_rate",
+    "per_device_train_batch_size",
+    "gradient_accumulation_steps",
+    "max_length",
+    "packing",
+    "torch_dtype",
+    "loss_scale",
+    "lora_rank",
+    "lora_alpha",
+    "lora_dropout",
+)
 
 
 def build_swift_config(config: Config, dataset: str, output_dir: str, stage: str) -> dict[str, Any]:
@@ -29,17 +56,39 @@ def build_swift_config(config: Config, dataset: str, output_dir: str, stage: str
         "lora_rank": train.get("lora_rank", 8),
         "lora_alpha": train.get("lora_alpha", 16),
         "lora_dropout": train.get("lora_dropout", 0.05),
-        "stage": stage,
-        "config_fingerprint": config.fingerprint(),
-        "template_hash": config.get("model.template_hash", ""),
     }
+
+
+def build_swift_meta(config: Config, dataset: str, output_dir: str, stage: str) -> dict[str, Any]:
+    return {
+        "stage": stage,
+        "base": config.get("model.base"),
+        "revision": config.get("model.revision", "main"),
+        "dataset": dataset,
+        "output_dir": output_dir,
+        "template_hash": config.get("model.template_hash", ""),
+        "config_fingerprint": config.fingerprint(),
+        "swift_keys": list(SWIFT_KEYS),
+    }
+
+
+def meta_path(path: str | Path) -> Path:
+    path = Path(path)
+    return path.with_suffix(".meta.json")
 
 
 def write_swift_config(config: Config, dataset: str, output_dir: str, stage: str, path: str | Path) -> Path:
     payload = build_swift_config(config, dataset, output_dir, stage)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 显式写 UTF-8、不排序键，便于人工对照两份阶段配置。
+    path.write_text(
+        yaml.safe_dump(payload, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    meta_path(path).write_text(
+        json.dumps(build_swift_meta(config, dataset, output_dir, stage), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
     return path
 
 
