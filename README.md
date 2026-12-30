@@ -1,8 +1,8 @@
 # 作业二：Qwen2.5-0.5B 工具调用微调
 
-在 `Qwen/Qwen2.5-0.5B` 上做课程作业二的三阶段实验：先看原始 Base 在诊断集上的表现，再用 2,000 条初始数据做首次监督微调（剔除 1 条超长调用后为 1,999 条），然后按错误改数据重训，最后在测试集上统一对照。推理和判分自己实现，三阶段共用同一套提示拼接、贪心解码和判分规则。
+在 `Qwen/Qwen2.5-0.5B` 上做课程作业二的三阶段实验：先看原始 Base 在诊断集上的表现，再用 2,000 条初始数据做首次监督微调，然后按错误改数据重训，最后在测试集上统一对照。推理和判分自己实现，三阶段共用同一套提示拼接、贪心解码和判分规则。
 
-现状：代码与数据管线已跑通（45 个单测全绿，ruff 无告警，两份数据版本已生成），但真实 Base 推理和两次 LoRA 训练还没跑。已有的评测数字只来自 Mock 流程（诊断集 400 条，总体 20%，Irrelevance 100%），不能当实验结果用。
+甲负责的实验入口和复现步骤见 [阶段一记录](docs/stage1.md)。真实 Base 在剔除 quick100 后答对 113/400，格式失败 111/400。分项与选做对照见 [报告初稿](docs/甲_阶段一报告初稿.md)。后续 LoRA 和 test 结果须在对应轮次补充。
 
 ## 1. 作业要求与本仓库的对应
 
@@ -22,8 +22,8 @@
 | 初始训练集空调用 | 2,000 条中 0 条；扩展池 57,758 条中 0 条 | 模型没学过"无工具可用"，必须自己造负样本 |
 | 评测空答案 | dev 100/500、test 150/750（各 20%） | 只报总体准确率会被"永远返回 `[]`"刷到 20% |
 | 候选工具数 | 训练中位 3 个；dev/test 68% 只有 1 个候选 | 训练与评测分布不一致，泛化会被高估 |
-| 命名空间 | 训练 0% 带前缀；dev 52.4%、test 52.9% 带前缀 | 名称对不齐会被误判成工具选择错 |
-| 调用次数 | 训练 1–8 次，另有 1 条 52 次（`line_1339`） | 该条目标在 4,096 长度下会被截断，阶段二剔除 |
+| 命名空间 | 训练 0% 带前缀；dev 52.4%、test 52.9% 的题目有带前缀候选 | 名称对不齐会被误判成工具选择错 |
+| 调用次数 | 训练 1–8 次，另有 1 条 52 次（`line_1339`） | 实测含结束换行共 2,014 token，保留 |
 | 参数类型 | str / int / list / float / bool / dict / 空值 | 判分必须保留 JSON 类型，不能静默转换 |
 | 重复请求 | 初始集 4 组重复；扩展池 957 组，其中 295 条与训练集重合 | 补样和负样本都要避开，防止重复计分 |
 
@@ -32,7 +32,7 @@
 ## 3. 目录
 
 ```
-assignment2-tool-calling-sft/
+nlp-hw2-tool-calling-sft/
 ├── configs/
 │   ├── data.yaml              # 审计与数据构造参数（负样本比例、命名空间概率）
 │   ├── stage1_base.yaml       # Base 推理：固定贪心
@@ -66,7 +66,7 @@ assignment2-tool-calling-sft/
 │   │   └── attribution.py     # 错例统计与训练集同构提示
 │   └── utils/
 ├── scripts/                   # 审计、判分的薄封装
-├── tests/                     # 45 个单元测试
+├── tests/                     # 单元测试与回归用例
 ├── .github/workflows/ci.yml
 ├── pyproject.toml
 ├── requirements.txt
@@ -79,9 +79,10 @@ assignment2-tool-calling-sft/
 Python 3.10+；判分逻辑不依赖 GPU，训练和真实推理需要。
 
 ```bash
-cd assignment2-tool-calling-sft
+cd nlp-hw2-tool-calling-sft
 python -m venv .venv
-pip install -e ".[dev]"
+source .venv/bin/activate  # Windows PowerShell 使用 .\.venv\Scripts\Activate.ps1
+python -m pip install -e ".[dev,train,constrained]"
 ```
 
 课程数据包（`train/`、`benchmark/`）不进仓库，按下面任一方式指过去：
@@ -93,7 +94,7 @@ pip install -e ".[dev]"
 在作业二目录下直接运行时用相对路径即可：
 
 ```powershell
-$env:TOOL_SFT_DATA_DIR = "..\作业二_学生发放包-1"
+$env:TOOL_SFT_DATA_DIR = "../作业二_学生发放包-1"
 ```
 
 ## 5. 三阶段
@@ -102,14 +103,15 @@ $env:TOOL_SFT_DATA_DIR = "..\作业二_学生发放包-1"
 
 ```bash
 python -m tool_sft.cli infer --config configs/stage1_base.yaml \
-  --split dev --data-dir "..\作业二_学生发放包-1" \
+  --split dev --data-dir "../作业二_学生发放包-1" \
   --model Qwen/Qwen2.5-0.5B --out outputs/pred_stage1_dev.jsonl
 
 python -m tool_sft.cli evaluate --config configs/eval.yaml \
-  --split dev --data-dir "..\作业二_学生发放包-1" \
+  --split dev --data-dir "../作业二_学生发放包-1" \
   --pred outputs/pred_stage1_dev.jsonl --out outputs/metrics_stage1_dev.json
 ```
 
+- 统一使用 guided。课程 system 末尾追加 `Begin with [ and end with ]. Output only the array.`，按合法数组整体闭合早停。
 - 主对照固定贪心（`do_sample=false`）；采样结果只能单列，不能和贪心混报。
 - Base 常见的是续写、前置解释、代码块、残缺 JSON，这几种都算格式失败，原始输出必须留着。
 - 若改用补全式或 few-shot 提示，要在报告里说明，`data/prompt.py` 提供了 `build_few_shot_messages`。
@@ -117,13 +119,13 @@ python -m tool_sft.cli evaluate --config configs/eval.yaml \
 ### 阶段二：首次 SFT
 
 ```bash
-# 阶段二版本：1999 条（剔除 52 次调用的 line_1339）；这次同时会写出 stage3，先不补样
+# 阶段二完整保留 2,000 条，阶段三先不补样
 python -m tool_sft.cli build-data --config configs/data.yaml \
-  --data-dir "..\作业二_学生发放包-1" --out-dir data/versions --pool-count 0
+  --data-dir "../作业二_学生发放包-1" --out-dir data/versions --pool-count 0
 
 # 开训前抽 3 条看编码后的输入、监督范围和结束符
 python -m tool_sft.cli preflight --config configs/stage2_lora.yaml \
-  --data data/versions/stage2/train.jsonl --num-samples 3 \
+  --data data/versions/stage2/train.jsonl --num-samples 3 --check-swift \
   --out outputs/preflight_stage2.json
 
 # 生成训练配置，先打印命令；确认无误再加 --execute
@@ -132,6 +134,7 @@ python -m tool_sft.cli train --config configs/stage2_lora.yaml configs/stage3_lo
   --output-dir checkpoints/stage2 --stage stage2 --out outputs/swift_stage2.yaml
 ```
 
+- 训练命令通过 `TOOL_SFT_DATA_DIR` 或 `--data-dir` 找到公共验证集，也可指定 `--val-dataset`。每轮保存和验证，按最低 `eval_loss` 选点。
 - 只对 assistant 段算 loss，prompt 段 label 为 `-100`；preflight 会断言监督范围和 `<|im_end|>` 位置。
 - 阶段二和阶段三必须从同一原始 Base 起步，`assert_same_base` 检查 `model.base` 与 `revision`。
 - `build-data` 一次写出 stage2 和 stage3 两版；阶段二只用 stage2，`--pool-count 0` 是先不补样，阶段三再按 200 重跑。
@@ -139,9 +142,9 @@ python -m tool_sft.cli train --config configs/stage2_lora.yaml configs/stage3_lo
 ### 阶段三：改数据重训
 
 ```bash
-# 1999 条初始 + 200 条分层补样 + 263 条负样本（12%），去重后 2458 条；工具名按真实前缀加命名空间
+# 预览版本基于 2,000 条初始数据和 200 条分层补样，添加 264 条负样本，去重后 2,460 条
 python -m tool_sft.cli build-data --config configs/data.yaml \
-  --data-dir "..\作业二_学生发放包-1" --out-dir data/versions --pool-count 200
+  --data-dir "../作业二_学生发放包-1" --out-dir data/versions --pool-count 200
 
 python -m tool_sft.cli train --config configs/stage2_lora.yaml configs/stage3_lora.yaml \
   --dataset data/versions/stage3/stage3.jsonl \
@@ -150,8 +153,8 @@ python -m tool_sft.cli train --config configs/stage2_lora.yaml configs/stage3_lo
 
 阶段三允许的改动只有数据，逐条对应一条假设：
 
-- **负样本**：删掉唯一正确工具、标签置 `[]`，比例 10–15%（默认 12%）；规则先验"被删的工具确实不在候选里"，再人工抽 30 条确认"确实无解"。
-- **命名空间**：按 dev/test 的真实前缀集合加前缀，同步改 assistant 目标；训练加前缀是提升能力，评测去前缀只是判分规则，报告里分开写。
+- **负样本**：删除参考调用涉及的工具、标签置 `[]`，按去重前正样本数的 12% 生成（264/2200，预览版最终占比 264/2460）；规则先验"被删的工具确实不在候选里"，再人工抽 30 条确认"确实无解"。
+- **命名空间**：只从 dev 候选名称提取前缀，同步改 assistant 目标；训练加前缀是提升能力，评测去前缀只是判分规则，报告里分开写。
 - **分层补样**：按候选工具数 × 调用次数从扩展池补，避开与训练集重复的 295 条请求。
 - **函数掩码**：可选的消融项，默认关闭；开启后工具名和目标名同步替换。
 
@@ -161,9 +164,9 @@ python -m tool_sft.cli train --config configs/stage2_lora.yaml configs/stage3_lo
 
 ```bash
 python -m tool_sft.cli infer --config configs/stage1_base.yaml --split test \
-  --data-dir "..\作业二_学生发放包-1" --out outputs/pred_stage1_test.jsonl
+  --data-dir "../作业二_学生发放包-1" --out outputs/pred_stage1_test.jsonl
 python -m tool_sft.cli evaluate --config configs/eval.yaml --split test \
-  --data-dir "..\作业二_学生发放包-1" \
+  --data-dir "../作业二_学生发放包-1" \
   --pred outputs/pred_stage1_test.jsonl --out outputs/metrics_stage1_test.json
 ```
 
@@ -213,8 +216,8 @@ python -m tool_sft.cli infer --config configs/stage2_lora.yaml --split test \
 
 ### 6.3 名称对齐、参数等价、多调用
 
-- 名称：自动去掉命名空间前缀、忽略大小写；缩写和别名写在 `configs/eval.yaml` 的 `aliases` 里。
-- 参数：参考答案里的列表是**可接受值集合**，不是"必须传列表"；比较保留 JSON 类型（`true` ≠ `1`，`"5"` ≠ `5`）；非必填参数允许省略空串。
+- 名称：忽略大小写，短名唯一时允许省略命名空间，多个同名候选须按全名区分；缩写和别名写在 `configs/eval.yaml` 的 `aliases` 里。
+- 参数：参考答案里的列表是**可接受值集合**，不是"必须传列表"；比较保留 JSON 类型（`true` ≠ `1`，`"5"` ≠ `5`）；仅非必填且参考值允许空串的参数可省略。
 - 多调用：二分图最大匹配（Kuhn），顺序无关，重复调用必须逐一匹配，不能合并。
 
 ### 6.4 Irrelevance 的四种情况
@@ -240,13 +243,13 @@ python -m tool_sft.cli infer --config configs/stage2_lora.yaml --split test \
 | 路径 | 内容 |
 |---|---|
 | `outputs/audit/audit.json` / `audit.md` | 缺陷统计、分布、泄漏检查 |
-| `data/versions/stage2/train.jsonl` + `manifest.json` | 阶段二数据版本（1999 条） |
-| `data/versions/stage3/stage3.jsonl` + `manifest.json` | 阶段三数据版本（2458 条） |
+| `data/versions/stage2/train.jsonl` + `manifest.json` | 阶段二全量版本（2,000 条） |
+| `data/versions/stage3/stage3.jsonl` + `manifest.json` | 阶段三预览版本（2,460 条，待错例分析后确定） |
 | `outputs/preflight_*.json` | 开训前编码抽检 |
 | `outputs/swift_stage*.yaml` + `*.meta.json` | 训练配置（只含 ms-swift 认的参数）与旁挂元信息（配置指纹、模板 hash、数据集、输出目录） |
 | `outputs/pred_*.jsonl` | 原始输出 + 解析状态 + 调用数组 |
 | `outputs/metrics_*.json` | 总体与分类准确率、五类错误计数 |
-| `outputs/attribution.json` | 错例统计与训练集同构提示 |
+| `outputs/metrics_*.attribution.json` | 错例统计与训练集同构提示 |
 
 ## 8. 当前实现状态
 
@@ -261,7 +264,7 @@ python -m tool_sft.cli infer --config configs/stage2_lora.yaml --split test \
 | 五类错误判分与二分图匹配 | 已实现，Mock dev 400 条跑通 |
 | 错例统计 | 已实现（类别频次 + 训练集 query 同构提示） |
 | 训练记录七项 | 有 `train/ledger.py`，但还没接进 CLI |
-| 真实训练与真实推理 | **未执行**，仓库里没有权重，也没有真实预测文件 |
+| 真实训练与真实推理 | Base 诊断评测使用本地真实权重。LoRA 训练和 test 终评留给后续轮次，权重和预测不入库 |
 | adapter 推理 | 已实现（`infer --adapter`，peft 挂载） |
 | 数据泄漏 n-gram 检查 | 只做 query 精确重合，n-gram 待补 |
 
@@ -270,7 +273,7 @@ python -m tool_sft.cli infer --config configs/stage2_lora.yaml --split test \
 - [ ] 数据包版本与 `manifest.json` 的 sha256 对得上；
 - [ ] 三阶段的推理都用同一 `model.base` 与 `revision`，阶段二/三从同一原始 Base 起步；
 - [ ] 提示拼接、解码设置、判分规则三阶段完全一致，配置指纹可对比；
-- [ ] preflight 的 `template_hash` 已回填，推理时比对了模板；
+- [ ] `template_hash` 与推理 `prompt_hash` 均已校验；
 - [ ] 训练记录七项齐全，有效 token 数与日志一致；
 - [ ] dev 统计已剔除 quick100，并写明剔除条数；
 - [ ] test 只跑一次，有运行时间；

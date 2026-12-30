@@ -30,8 +30,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "model": {
         "base": "Qwen/Qwen2.5-0.5B",
-        "revision": "main",
-        "template_hash": "TODO-set-after-preflight",
+        "revision": "060db6499f32faf8b98477b0a26969ef7d8b9987",
+        "template_hash": "812ceb543d487a2a05dacb37968254f156c8814ce138fa1b608c94a95099982e",
     },
     "train": {
         "train_type": "lora",
@@ -48,6 +48,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "loss_scale": "default",
     },
     "inference": {
+        "prompt_mode": "guided",
+        "prompt_hash": "a4f6fd5d958cea2d9a0954736bd17f43fc772cbbe2cb91a271e6a4294516f65e",
         "do_sample": False,
         "max_new_tokens": 512,
         "batch_size": 8,

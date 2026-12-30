@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +21,17 @@ from ..config import Config
 SWIFT_KEYS: tuple[str, ...] = (
     "model",
     "model_revision",
+    "use_hf",
+    "template",
     "train_type",
     "dataset",
+    "val_dataset",
+    "split_dataset_ratio",
+    "save_strategy",
+    "eval_strategy",
+    "load_best_model_at_end",
+    "metric_for_best_model",
+    "greater_is_better",
     "output_dir",
     "num_train_epochs",
     "learning_rate",
@@ -37,11 +47,13 @@ SWIFT_KEYS: tuple[str, ...] = (
 )
 
 
-def build_swift_config(config: Config, dataset: str, output_dir: str, stage: str) -> dict[str, Any]:
+def build_swift_config(config: Config, dataset: str, output_dir: str, stage: str, validation=None) -> dict[str, Any]:
     train = config.get("train", {})
-    return {
+    payload = {
         "model": config.get("model.base"),
         "model_revision": config.get("model.revision", "main"),
+        "use_hf": True,
+        "template": "qwen2_5",
         "train_type": train.get("train_type", "lora"),
         "dataset": dataset,
         "output_dir": output_dir,
@@ -57,6 +69,15 @@ def build_swift_config(config: Config, dataset: str, output_dir: str, stage: str
         "lora_alpha": train.get("lora_alpha", 16),
         "lora_dropout": train.get("lora_dropout", 0.05),
     }
+    if validation:
+        if Path(dataset).resolve() == Path(validation).resolve():
+            raise ValueError("验证集与训练集路径相同")
+        payload.update(
+            val_dataset=Path(validation).as_posix(), split_dataset_ratio=0.0,
+            save_strategy="epoch", eval_strategy="epoch", load_best_model_at_end=True,
+            metric_for_best_model="eval_loss", greater_is_better=False,
+        )
+    return payload
 
 
 def build_swift_meta(config: Config, dataset: str, output_dir: str, stage: str) -> dict[str, Any]:
@@ -77,16 +98,19 @@ def meta_path(path: str | Path) -> Path:
     return path.with_suffix(".meta.json")
 
 
-def write_swift_config(config: Config, dataset: str, output_dir: str, stage: str, path: str | Path) -> Path:
-    payload = build_swift_config(config, dataset, output_dir, stage)
+def write_swift_config(config: Config, dataset: str, output_dir: str, stage: str, path: str | Path, validation=None) -> Path:
+    payload = build_swift_config(config, dataset, output_dir, stage, validation)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     # 显式写 UTF-8、不排序键，便于人工对照两份阶段配置。
     path.write_text(
         yaml.safe_dump(payload, allow_unicode=True, sort_keys=False), encoding="utf-8"
     )
+    meta = build_swift_meta(config, dataset, output_dir, stage)
+    meta["val_dataset"] = payload.get("val_dataset")
+    meta["swift_keys"] = list(payload)
     meta_path(path).write_text(
-        json.dumps(build_swift_meta(config, dataset, output_dir, stage), ensure_ascii=False, indent=2),
+        json.dumps(meta, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
     return path
@@ -97,10 +121,14 @@ def assert_same_base(configs: list[Config]) -> None:
     bases = {(c.get("model.base"), c.get("model.revision")) for c in configs}
     if len(bases) > 1:
         raise ValueError(f"三阶段 base 不一致: {bases}")
+    if len({cfg.get("model.template_hash") for cfg in configs}) > 1:
+        raise ValueError("模板指纹不一致")
+    if any(cfg.get("inference") != configs[0].get("inference") for cfg in configs):
+        raise ValueError("三阶段推理设置不一致")
 
 
 def build_command(swift_config_path: str | Path) -> list[str]:
-    return ["swift", "sft", "--config", str(swift_config_path)]
+    return [sys.executable, "-m", "swift.cli.main", "sft", "--config", str(swift_config_path)]
 
 
 def run_swift(swift_config_path: str | Path, execute: bool = False) -> int:

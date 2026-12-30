@@ -1,5 +1,6 @@
 -r requirements.txt
 torch>=2.1
-transformers>=4.40
-peft>=0.10
-ms-swift>=3.0
+transformers==4.57.6
+accelerate==1.16.0
+peft==0.18.1
+ms-swift==3.12.6

@@ -33,6 +33,10 @@ def _fail(reason: str, span: str = "") -> ParseResult:
     return ParseResult(status="format_error", error=reason, span=span)
 
 
+def _reject_non_json_number(value: str):
+    raise ValueError(value)
+
+
 def parse_prediction(raw: str | None) -> ParseResult:
     if raw is None:
         return _fail("empty_output")
@@ -73,9 +77,11 @@ def parse_prediction(raw: str | None) -> ParseResult:
         return _fail("unclosed_array", text[start:])
     span = text[start:end]
     try:
-        payload = json.loads(span)
+        payload = json.loads(span, parse_constant=_reject_non_json_number)
     except json.JSONDecodeError as exc:
         return _fail(f"invalid_json:{exc.msg}", span)
+    except (ValueError, RecursionError):
+        return _fail("invalid_json", span)
     if not isinstance(payload, list):
         return _fail("not_array", span)
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any
 
-from ..schemas import BenchmarkItem, Prediction, ScoreResult
+from ..schemas import ERROR_TYPES, BenchmarkItem, Prediction, ScoreResult
 from .matcher import AliasTable, match_report
 
 
@@ -40,7 +40,7 @@ def score_one(
             item.sample_id, item.category, False, "wrong_invocation", "under_call", len(gt_calls), 0
         )
 
-    aliases = aliases or AliasTable()
+    aliases = (aliases or AliasTable()).for_tools(item.tools)
     pred_names = Counter(aliases.canonical(str(c.get("name", ""))) for c in pred_calls)
     gt_names = Counter(aliases.canonical(str(c.get("name", ""))) for c in gt_calls)
 
@@ -69,6 +69,8 @@ def score_dataset(
     numeric_tolerance: float = 0.0,
 ) -> dict[str, Any]:
     pred_map = {p.sample_id: p for p in predictions}
+    if len(pred_map) != len(predictions):
+        raise ValueError("预测文件包含重复 sample_id")
     results = [score_one(item, pred_map.get(item.sample_id), aliases, numeric_tolerance) for item in items]
 
     per_category: dict[str, dict[str, Any]] = {}
@@ -79,18 +81,29 @@ def score_dataset(
             "total": len(subset),
             "correct": correct,
             "accuracy": round(correct / len(subset), 4) if subset else 0.0,
+            "error_types": dict(Counter(r.error_type for r in subset)),
         }
 
     errors = Counter(r.error_type for r in results)
     correct_total = sum(1 for r in results if r.correct)
+    strata: dict[tuple[int, int], Counter] = {}
+    for item, result in zip(items, results, strict=True):
+        strata.setdefault((len(item.tools), result.gt_count), Counter())[result.error_type] += 1
     return {
         "overall": {
             "total": len(results),
             "correct": correct_total,
             "accuracy": round(correct_total / len(results), 4) if results else 0.0,
+            "format_failure_rate": round(errors["format"] / len(results), 4) if results else 0.0,
         },
         "per_category": per_category,
-        "error_types": {name: errors.get(name, 0) for name in ("correct", "format", "wrong_invocation", "tool", "count", "param")},
+        "error_types": {name: errors[name] for name in ERROR_TYPES},
+        "invocation": {key: sum(r.detail == key for r in results) for key in ("over_call", "under_call")},
+        "strata": [
+            {"tools": k[0], "calls": k[1], "total": sum(counts.values()),
+             **{name: counts[name] for name in ERROR_TYPES}}
+            for k, counts in sorted(strata.items())
+        ],
         "results": [r.to_dict() for r in results],
     }
 
