@@ -7,10 +7,11 @@
    │
    ├─ train/initial_train.jsonl ──► 阶段二数据版本 ──► LoRA SFT ──► 阶段二模型
    ├─ train/extension_pool.jsonl ─┐
-   ├─ train/validation.jsonl      │ 分层补样 + H1 负样本 + 命名空间
+   │                              │ 分层补样 + H1 负样本 + 命名空间
    │                              ▼
    └──────────────────────── 阶段三数据版本 ──► LoRA SFT ──► 阶段三模型
                                                               │
+train/validation.jsonl ────────► 两轮独立验证及选点，禁止混入训练
 benchmark/dev_questions+answers ──► 阶段一 Base 评测 ──────────┤
 benchmark/test_questions+answers ──► 方案冻结后统一评测 ◄──────┘
 ```
@@ -53,11 +54,11 @@ benchmark/test_questions+answers ──► 方案冻结后统一评测 ◄──
 - 参数键、值、类型错误；
 - 是否出现续写、解释文字、代码块、残缺 JSON。
 
-若 Base 不能按对话模板作答，改用补全式 + few-shot，并在报告中说明。
+quick100 上独立比较 chat、fewshot 和 guided。三阶段统一采用 guided 和贪心解码，额外解码实验单列。
 
 ## 5. 阶段二：首次 SFT
 
-- 数据：`initial_train.jsonl` 2,000 条，剔除 1 条 52 次调用的 `line_1339`（目标在 4,096 长度下被截断）后 1,999 条，剔除原因写进 `manifest.json`。
+- 保留 `initial_train.jsonl` 的 2,000 条。用 ms-swift 3.12.6 逐条核对，`line_1339` 最长，共 2,014 token，低于 4,096。
 - 训练：LoRA（默认 rank 8），只对 assistant 段计 loss，EOS 断言；给 ms-swift 的配置只含框架认识的参数，配置指纹与模板 hash 另存 `.meta.json`。
 - 评测：同一套 dev 判分，产出五类错误指标。
 - 分析：抽 10–20 条典型错例，回查训练集是否有同构样本、是否有冲突标签。
@@ -80,7 +81,7 @@ benchmark/test_questions+answers ──► 方案冻结后统一评测 ◄──
 | Base 输出无法解析 | 计入 `format` 类；保留原始输出 |
 | 模型返回 `[]` 但应有调用 | `wrong_invocation`（该调未调） |
 | 模型调用但参考答案为空 | `wrong_invocation`（过拒的反面：误调用） |
-| 工具名只差命名空间 | 自动去前缀后匹配；别名表兜底 |
+| 工具名只差命名空间 | 仅允许唯一短名和完整候选名对齐，同后缀时全名优先 |
 | 参数类型不同 | `param` 类，不做静默强转 |
 | 多调用顺序不同 | 二分图匹配后仍可判对 |
 | quick100 被重复统计 | 正式报告剔除 quick100 |

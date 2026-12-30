@@ -46,6 +46,9 @@ class Prediction:
     parse_status: str
     calls: list[dict[str, Any]] = field(default_factory=list)
     error: str = ""
+    prompt: str = ""
+    finish_reason: str = ""
+    generated_tokens: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

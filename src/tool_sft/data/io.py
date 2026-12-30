@@ -24,19 +24,10 @@ def read_jsonl(path: str | Path) -> list[dict[str, Any]]:
 
 
 def collect_real_prefixes(data_dir: str | Path) -> tuple[str, ...]:
-    """从 dev/test 的 function 定义统计真实命名空间前缀集合。
-
-    评测集用的是 restaurant_search.find_closest 这类真实模块名，训练侧的命名空间
-    增强若用 math./finance. 等臆造前缀，模型学到的前缀分布与测试分布不一致，增强基本无效。
-    这里直接从评测集提取真实前缀（如 restaurant_search, geometry, math, finance...），
-    让训练增强贴近测试分布。返回空元组表示评测集未带命名空间。
-    """
+    """数据增强只使用 dev 工具定义，禁止读取 test。"""
     prefixes: set[str] = set()
-    root = Path(data_dir) / "benchmark"
-    for split in ("dev", "test"):
-        path = root / f"{split}_questions.jsonl"
-        if not path.exists():
-            continue
+    path = Path(data_dir) / "benchmark" / "dev_questions.jsonl"
+    if path.exists():
         for row in read_jsonl(path):
             for tool in row.get("function") or []:
                 name = str(tool.get("name", ""))
@@ -136,13 +127,22 @@ def load_benchmark(
     exclude_quick100: bool = False,
 ) -> list[BenchmarkItem]:
     root = Path(data_dir) / "benchmark"
-    questions = read_jsonl(root / f"{split}_questions.jsonl")
-    answers = {row["id"]: row.get("ground_truth", []) for row in read_jsonl(root / f"{split}_answers.jsonl")}
-    excluded = load_quick100_ids(data_dir) if exclude_quick100 else set()
+    source = "dev" if split == "quick100" else split
+    questions = read_jsonl(root / f"{source}_questions.jsonl")
+    references = read_jsonl(root / f"{source}_answers.jsonl")
+    answers = {row["id"]: row["ground_truth"] for row in references}
+    ids = {row["id"] for row in questions}
+    if len(ids) != len(questions) or len(answers) != len(references) or ids != answers.keys():
+        raise ValueError(f"{source} 问题和参考答案 id 重复或不一致")
+    quick = load_quick100_ids(data_dir) if source == "dev" else set()
+    if (split == "quick100" or (split == "dev" and exclude_quick100)) and (not quick or not quick <= ids):
+        raise ValueError("quick100 缺失或包含 dev 以外的 id")
     items: list[BenchmarkItem] = []
     for row in questions:
         sample_id = row["id"]
-        if exclude_quick100 and sample_id in excluded:
+        if split == "quick100" and sample_id not in quick:
+            continue
+        if split == "dev" and exclude_quick100 and sample_id in quick:
             continue
         items.append(
             BenchmarkItem(
@@ -150,7 +150,7 @@ def load_benchmark(
                 category=category_from_id(sample_id),
                 query=extract_benchmark_query(row.get("question")),
                 tools=row.get("function") or [],
-                ground_truth=normalize_ground_truth(answers.get(sample_id, [])),
+                ground_truth=normalize_ground_truth(answers[sample_id]),
             )
         )
     return items

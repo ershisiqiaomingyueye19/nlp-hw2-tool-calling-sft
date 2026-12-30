@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import load_config
@@ -19,8 +22,19 @@ from .data.io import (
 from .eval.attribution import attribute
 from .eval.matcher import AliasTable
 from .eval.scorer import score_dataset
-from .inference.generate import HFGenerator, MockGenerator, load_predictions, run_inference, save_predictions
-from .train.formatting import preflight_check
+from .inference.generate import (
+    PROMPT_MODES,
+    HFGenerator,
+    MockGenerator,
+    build_examples,
+    build_prompt,
+    call_schema,
+    load_predictions,
+    run_inference,
+    save_predictions,
+)
+from .schemas import BenchmarkItem
+from .train.formatting import check_swift_dataset, preflight_check, verify_template
 from .train.sft import assert_same_base, meta_path, run_swift, write_swift_config
 from .utils.logging import setup_logging
 
@@ -47,9 +61,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
 
     out = Path(args.out_dir)
     max_call_count = int(config.get("build.max_call_count", 10))
-    # 阶段二也剔除异常调用样本并记录 manifest（原“原样写入”会把截断目标送进训练）
     stage2 = write_stage2(initial, out / "stage2", max_call_count=max_call_count)
-    # 命名空间前缀优先用评测集真实前缀，避免训练/测试前缀分布不一致
     real_prefixes = collect_real_prefixes(root) or None
     manifest = build_stage3(
         initial,
@@ -65,8 +77,11 @@ def _cmd_build(args: argparse.Namespace) -> int:
         prefixes=real_prefixes,
     )
     if real_prefixes:
-        manifest["namespace_prefixes_source"] = "dev/test 真实前缀集合"
+        manifest["namespace_prefixes_source"] = "dev"
         manifest["namespace_prefixes"] = list(real_prefixes)
+        (out / "stage3" / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
     print(json.dumps({"stage2": stage2, "stage3": manifest}, ensure_ascii=False, indent=2))
     return 0
 
@@ -79,10 +94,19 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
         print("需要安装 transformers：pip install -r requirements-train.txt")
         return 2
     tokenizer = AutoTokenizer.from_pretrained(
-        args.model or config.get("model.base"), trust_remote_code=True
+        args.model or config.get("model.base"), revision=config.get("model.revision")
     )
-    rows = read_jsonl(args.data)[: args.num_samples]
-    report = preflight_check(tokenizer, rows, int(config.get("train.max_length", 4096)))
+    rows = read_jsonl(args.data)
+    max_length = int(config.get("train.max_length", 4096))
+    report = preflight_check(tokenizer, rows[:args.num_samples], max_length)
+    verify_template(tokenizer, config.get("model.template_hash"))
+    report["revision"] = config.get("model.revision")
+    if args.check_swift:
+        report["swift"] = check_swift_dataset(
+            tokenizer, rows, args.model or config.get("model.base"), config.get("model.revision"),
+            max_length, config.get("train.loss_scale"),
+        )
+    report["dataset_sha256"] = hashlib.sha256(Path(args.data).read_bytes()).hexdigest()
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -93,8 +117,16 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
 def _cmd_train(args: argparse.Namespace) -> int:
     configs = [load_config(path) for path in args.config]
     assert_same_base(configs)
-    config = configs[0]
-    path = write_swift_config(config, args.dataset, args.output_dir, args.stage, args.out)
+    config = next((cfg for cfg in configs if cfg.path.stem.startswith(args.stage)), None)
+    if len(configs) > 1 and config is None:
+        raise ValueError("多配置时必须能按阶段定位配置文件")
+    config = config or configs[0]
+    if any(c.get("train") != config.get("train") for c in configs if c.path.stem.startswith(("stage2", "stage3"))):
+        raise ValueError("阶段二和三的主训练超参不一致")
+    validation = Path(args.val_dataset) if args.val_dataset else _data_root(config, args.data_dir) / "train/validation.jsonl"
+    if args.execute and not validation.is_file():
+        raise FileNotFoundError(f"未找到公共验证集 {validation}")
+    path = write_swift_config(config, args.dataset, args.output_dir, args.stage, args.out, validation)
     code = run_swift(path, execute=args.execute)
     print(
         json.dumps(
@@ -114,20 +146,65 @@ def _cmd_train(args: argparse.Namespace) -> int:
 def _cmd_infer(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     root = _data_root(config, args.data_dir)
+    started = datetime.now(timezone.utc).isoformat()
+    model = args.model or config.get("model.base")
+    mode = args.prompt_mode or config.get("inference.prompt_mode", "chat")
+    if args.sample_seed is not None and (args.split != "quick100" or args.mock or args.constrained):
+        raise ValueError("采样只用于 quick100 单独对照，不与约束解码混用")
+    if args.split == "test" and (args.limit or args.prompt_mode or args.mock or args.constrained):
+        raise ValueError("test 只使用冻结主配置完整评测，调试请使用 quick100")
+    if args.constrained and args.mock:
+        raise ValueError("约束解码需要真实模型")
+    if config.get("inference.do_sample"):
+        raise ValueError("主对照仅支持固定贪心")
     items = load_benchmark(root, args.split)
+    examples = build_examples(root) if mode == "fewshot" else ""
+    probe = build_prompt(BenchmarkItem("probe", "simple", "hello", [{"name": "probe", "parameters": {}}], []),
+                         mode, examples)
+    prompt_hash = hashlib.sha256(probe.encode()).hexdigest()
+    if not args.prompt_mode and config.get("inference.prompt_hash") != prompt_hash:
+        raise ValueError(f"冻结提示与实际拼接不一致，实际指纹 {prompt_hash}")
     if args.limit:
         items = items[: args.limit]
     if args.mock:
         generator = MockGenerator()
     else:
         generator = HFGenerator(
-            args.model or config.get("model.base"),
+            model,
+            revision=config.get("model.revision"),
+            template_hash=config.get("model.template_hash"),
+            stop=config.get("inference.stop"),
+            early_stop=mode == "guided",
+            schemas=[call_schema(q.tools) for q in items] if args.constrained else None,
+            sample_seed=args.sample_seed,
             max_new_tokens=int(config.get("inference.max_new_tokens", 512)),
             batch_size=int(config.get("inference.batch_size", 8)),
             adapter_path=args.adapter or None,
         )
-    predictions = run_inference(items, generator)
+    tick = time.perf_counter()
+    predictions = run_inference(items, generator, mode, examples)
+    elapsed = time.perf_counter() - tick
     save_predictions(predictions, args.out)
+    meta = {
+        "started_utc": started, "seconds": elapsed, "model": model, "adapter": args.adapter,
+        "revision": config.get("model.revision"), "template_hash": config.get("model.template_hash"),
+        "split": args.split, "count": len(items), "mock": args.mock, "prompt_mode": mode,
+        "constrained": args.constrained,
+        "prompt_hash": prompt_hash,
+        "examples_sha256": hashlib.sha256(examples.encode()).hexdigest() if examples else None,
+        "inference": {**config.get("inference"), "prompt_mode": mode, "prompt_hash": prompt_hash},
+        "config_fingerprint": config.fingerprint(),
+        "eos_ids": getattr(generator, "eos_ids", []),
+    }
+    if args.sample_seed is not None:
+        meta["inference"].update(do_sample=True, temperature=0.7, top_p=0.9, top_k=0, seed=args.sample_seed)
+    if not args.mock:
+        import torch
+        import transformers
+        meta.update(torch=torch.__version__, transformers=transformers.__version__)
+        if torch.cuda.is_available():
+            meta.update(gpu=torch.cuda.get_device_name(), peak_cuda_mib=torch.cuda.max_memory_allocated() / 2**20)
+    meta_path(args.out).write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
     failed = sum(1 for p in predictions if p.parse_status != "ok")
     print(json.dumps({"predictions": len(predictions), "format_failures": failed, "out": args.out}, ensure_ascii=False, indent=2))
     return 0
@@ -136,8 +213,8 @@ def _cmd_infer(args: argparse.Namespace) -> int:
 def _cmd_evaluate(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     root = _data_root(config, args.data_dir)
-    exclude = bool(config.get("eval.exclude_quick100_from_dev_report", False))
-    quick100 = load_quick100_ids(root)
+    exclude = args.split == "dev" and bool(config.get("eval.exclude_quick100_from_dev_report", False))
+    quick100 = load_quick100_ids(root) if exclude else set()
     items = load_benchmark(root, args.split, exclude_quick100=exclude)
     predictions = load_predictions(args.pred)
     metrics = score_dataset(
@@ -147,7 +224,8 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         float(config.get("eval.numeric_tolerance", 0.0)),
     )
     # 记录 quick100 过滤口径，避免调试子集被重复计分
-    excluded = sorted(quick100 & {p.sample_id for p in predictions}) if exclude else []
+    excluded = sorted(quick100)
+    metrics["eval"] = config.get("eval")
     metrics["overall"]["quick100_excluded"] = int(exclude)
     metrics["overall"]["quick100_count"] = len(excluded)
     # 预测文件不全时，缺的题会被判成格式失败；覆盖率写进指标，避免把“没跑完”读成“全错”
@@ -168,7 +246,7 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         for row in train_rows
     }
     attribution = attribute(metrics["results"], queries, train_queries)
-    (out.parent / "attribution.json").write_text(
+    out.with_suffix(".attribution.json").write_text(
         json.dumps(attribution, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     print(json.dumps({"overall": metrics["overall"], "per_category": metrics["per_category"], "error_types": metrics["error_types"]}, ensure_ascii=False, indent=2))
@@ -191,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
     build_parser.add_argument("--config", default="configs/data.yaml")
     build_parser.add_argument("--data-dir", default="")
     build_parser.add_argument("--out-dir", default="data/versions")
-    build_parser.add_argument("--pool-count", type=int, default=1000)
+    build_parser.add_argument("--pool-count", type=int, default=200)
     build_parser.set_defaults(func=_cmd_build)
 
     preflight_parser = sub.add_parser("preflight", help="开训前编码抽检")
@@ -199,12 +277,15 @@ def main(argv: list[str] | None = None) -> int:
     preflight_parser.add_argument("--data", default="data/versions/stage2/train.jsonl")
     preflight_parser.add_argument("--model", default="")
     preflight_parser.add_argument("--num-samples", type=int, default=3)
+    preflight_parser.add_argument("--check-swift", action="store_true", help="对照 ms-swift 全量检查 token 和标签")
     preflight_parser.add_argument("--out", default="outputs/preflight.json")
     preflight_parser.set_defaults(func=_cmd_preflight)
 
     train_parser = sub.add_parser("train", help="生成/执行 ms-swift 训练配置")
     train_parser.add_argument("--config", nargs="+", default=["configs/stage2_lora.yaml"])
     train_parser.add_argument("--dataset", required=True)
+    train_parser.add_argument("--data-dir", default="")
+    train_parser.add_argument("--val-dataset", default="", help="默认使用课程包 train/validation.jsonl")
     train_parser.add_argument("--output-dir", required=True)
     train_parser.add_argument("--stage", default="stage2")
     train_parser.add_argument("--out", default="outputs/swift_config.yaml", help="ms-swift 配置（YAML）；同目录另写一份 .meta.json 记录指纹与模板 hash")
@@ -214,18 +295,21 @@ def main(argv: list[str] | None = None) -> int:
     infer_parser = sub.add_parser("infer", help="批量推理（默认固定贪心）")
     infer_parser.add_argument("--config", default="configs/stage1_base.yaml")
     infer_parser.add_argument("--data-dir", default="")
-    infer_parser.add_argument("--split", default="dev", choices=["dev", "test"])
+    infer_parser.add_argument("--split", default="dev", choices=["dev", "quick100", "test"])
+    infer_parser.add_argument("--prompt-mode", choices=PROMPT_MODES, help="调试或单列对照用的提示方式")
     infer_parser.add_argument("--model", default="")
     infer_parser.add_argument("--adapter", default="", help="LoRA adapter 目录；与 --model 同时给出时加载到该 base 上")
     infer_parser.add_argument("--limit", type=int, default=0)
     infer_parser.add_argument("--mock", action="store_true")
+    infer_parser.add_argument("--constrained", action="store_true", help="单列实验，仅约束 JSON 结构和工具名称")
+    infer_parser.add_argument("--sample-seed", type=int, help="仅 quick100，对照温度 0.7、top_p 0.9 的采样")
     infer_parser.add_argument("--out", required=True)
     infer_parser.set_defaults(func=_cmd_infer)
 
     eval_parser = sub.add_parser("evaluate", help="按五类错误判分")
     eval_parser.add_argument("--config", default="configs/eval.yaml")
     eval_parser.add_argument("--data-dir", default="")
-    eval_parser.add_argument("--split", default="dev", choices=["dev", "test"])
+    eval_parser.add_argument("--split", default="dev", choices=["dev", "quick100", "test"])
     eval_parser.add_argument("--pred", required=True)
     eval_parser.add_argument("--out", default="outputs/metrics.json")
     eval_parser.set_defaults(func=_cmd_evaluate)

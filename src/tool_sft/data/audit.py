@@ -3,17 +3,57 @@
 from __future__ import annotations
 
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
 from ..config import Config
-from ..schemas import ToolSample
+from ..eval.matcher import normalize_name
+from ..schemas import BenchmarkItem, ToolSample
 from .io import load_benchmark, load_training
 
 
 def _normalize_query(query: str) -> str:
     return " ".join(query.lower().split())
+
+
+def stratify(rows: list[ToolSample] | list[BenchmarkItem]) -> list[dict[str, Any]]:
+    """每题仅计一次，类型按本题所有参数取并集。BFCL 仅展开最外层可接受值集合。"""
+    counts: Counter = Counter()
+    for row in rows:
+        benchmark = isinstance(row, BenchmarkItem)
+        calls = row.ground_truth if benchmark else row.target_calls
+        types = set()
+        for call in calls:
+            for v in (call.get("arguments") or {}).values():
+                choices = v if benchmark and isinstance(v, list) else [v]
+                types.update(type(choice).__name__ for choice in choices)
+        counts[(len(row.tools), len(calls), tuple(sorted(types)))] += 1
+    return [
+        {"tools": tools, "calls": calls, "types": list(types), "samples": n}
+        for (tools, calls, types), n in sorted(counts.items())
+    ]
+
+
+def dev_rule_audit(items: list[BenchmarkItem]) -> dict[str, Any]:
+    """用候选 schema 与参考调用检查名称映射覆盖度，按调用计数。"""
+    stats = Counter(total_calls=0, ambiguous_suffix=0, unmatched=0, required_empty=0, optional_empty=0)
+    for item in items:
+        for call in item.ground_truth:
+            stats["total_calls"] += 1
+            name = call["name"]
+            candidates = [t for t in item.tools if normalize_name(t["name"]) == normalize_name(name)]
+            if len(candidates) > 1:
+                stats["ambiguous_suffix"] += 1
+                candidates = [t for t in candidates if t["name"].casefold() == name.casefold()]
+            if len(candidates) != 1:
+                stats["unmatched"] += 1
+                continue
+            required = candidates[0].get("parameters", {}).get("required", [])
+            for key, accepted in call["arguments"].items():
+                if isinstance(accepted, list) and "" in accepted:
+                    stats["required_empty" if key in required else "optional_empty"] += 1
+    return dict(stats)
 
 
 def dataset_stats(samples: list[ToolSample], max_call_count: int = 10) -> dict[str, Any]:
@@ -37,6 +77,11 @@ def dataset_stats(samples: list[ToolSample], max_call_count: int = 10) -> dict[s
 
     query_counter = Counter(_normalize_query(s.query) for s in samples)
     duplicates = {q: count for q, count in query_counter.items() if count > 1}
+    duplicate_ids = defaultdict(list)
+    for s in samples:
+        key = _normalize_query(s.query)
+        if key in duplicates:
+            duplicate_ids[key].append(s.sample_id)
     exact_counter = Counter(s.query for s in samples)
     exact_duplicates = {q: count for q, count in exact_counter.items() if count > 1}
     return {
@@ -50,11 +95,13 @@ def dataset_stats(samples: list[ToolSample], max_call_count: int = 10) -> dict[s
         "namespace_sample_ratio": round(namespace_samples / len(samples), 4) if samples else 0.0,
         "param_types": dict(param_types),
         "duplicate_query_groups": len(duplicates),
+        "duplicate_sample_ids": list(duplicate_ids.values()),
         "duplicate_query_extra": sum(c - 1 for c in duplicates.values()),
         "duplicate_query_groups_exact": len(exact_duplicates),
         "duplicate_query_extra_exact": sum(c - 1 for c in exact_duplicates.values()),
         "duplicate_query_examples": [q[:120] for q in list(duplicates)[:5]],
         "anomaly_ids": anomalies[:20],
+        "strata": stratify(samples),
     }
 
 
@@ -82,7 +129,12 @@ def benchmark_stats(items) -> dict[str, Any]:
         "categories": dict(categories),
         "empty_answers": len(empty_answers),
         "empty_answer_ids": empty_answers[:20],
-        "namespace_tool_ratio": round(namespace / len(items), 4) if items else 0.0,
+        "namespace_sample_ratio": round(namespace / len(items), 4) if items else 0.0,
+        "namespace_tool_ratio": round(
+            sum("." in t["name"] for item in items for t in item.tools)
+            / max(1, sum(len(item.tools) for item in items)), 4
+        ),
+        "strata": stratify(items),
         "tool_count_dist": {str(k): v for k, v in sorted(tool_counts.items())},
         "single_tool_ratio": round(tool_counts.get(1, 0) / len(items), 4) if items else 0.0,
     }
@@ -97,7 +149,10 @@ def query_overlap(left: list[ToolSample], right: list[ToolSample], limit: int = 
         if (q := _normalize_query(s.query)) in left_map
     ]
     exact_count = sum(1 for s in right if s.query in left_exact)
-    return {"count": len(overlap), "exact_count": exact_count, "examples": overlap[:limit]}
+    return {
+        "count": len(overlap), "exact_count": exact_count, "examples": overlap[:limit],
+        "matched_other_ids": [row["other_id"] for row in overlap],
+    }
 
 
 def resolve_data_root(config: Config, data_dir: str | Path | None = None) -> Path:
@@ -145,9 +200,19 @@ def audit(config: Config, data_dir: str | Path | None = None, limit: int | None 
         "validation": dataset_stats(validation, max_calls),
         "extension_pool": dataset_stats(extension, max_calls),
         "dev": benchmark_stats(dev),
+        "dev_rule_audit": dev_rule_audit(dev),
         "test": benchmark_stats(test),
         "overlap_extension_vs_train": query_overlap(train, extension),
+        "overlap_validation_vs_train": query_overlap(train, validation),
+        "overlap_extension_vs_validation": query_overlap(validation, extension),
     }
+    def bin_key(row):
+        return (row["tools"], row["calls"], tuple(row["types"]))
+    covered = {bin_key(row) for row in result["initial_train"]["strata"]}
+    for name in ("dev", "test"):
+        missing = [row for row in result[name]["strata"] if bin_key(row) not in covered]
+        result[name]["uncovered_strata"] = missing
+        result[name]["uncovered_samples"] = sum(row["samples"] for row in missing)
     return result
 
 
@@ -184,8 +249,10 @@ def format_report(stats: dict[str, Any]) -> str:
             f"- 样本数：{block['total']}",
             f"- 类别分布：{block['categories']}",
             f"- 空答案：{block['empty_answers']}（{block['empty_answers'] / block['total']:.1%}）",
-            f"- 带命名空间工具比例：{block['namespace_tool_ratio']}",
+            f"- 至少含一个带前缀工具的题目比例：{block['namespace_sample_ratio']:.2%}",
+            f"- 按全部候选工具计的带前缀比例：{block['namespace_tool_ratio']:.2%}",
             f"- 单候选工具比例：{block['single_tool_ratio']}",
+            f"- 初始训练集未覆盖的分层共 {len(block['uncovered_strata'])} 组，涉及 {block['uncovered_samples']} 题",
             "",
         ]
     overlap = stats["overlap_extension_vs_train"]
@@ -194,9 +261,25 @@ def format_report(stats: dict[str, Any]) -> str:
         "",
         f"- 扩展池与训练集重复 query（精确）：{overlap['exact_count']} 条",
         f"- 扩展池与训练集重复 query（归一化）：{overlap['count']} 条",
+        (f"- 验证集和初始集同请求 {stats['overlap_validation_vs_train']['count']} 条，"
+        f"扩展池和验证集同请求 {stats['overlap_extension_vs_validation']['count']} 条"),
         "- 口径说明：以上按 query 文本统计；若课程口径按 source_id/行号统计，报告中需注明差异。",
         "",
     ]
+    rules = stats["dev_rule_audit"]
+    lines += [
+        "## dev 判分规则检查", "",
+        (f"共 {rules['total_calls']} 次参考调用，其中 {rules['ambiguous_suffix']} 次遇到同名后缀，"
+        f"按全名优先匹配后还有 {rules['unmatched']} 次未匹配。"),
+        f"允许空串的参数中，{rules['required_empty']} 个必填，{rules['optional_empty']} 个可省略。", "",
+        "## 候选工具数、调用次数和参数类型", "",
+        ("每题按参数类型去重后只计一次。评测答案先展开一层可接受值列表。"
+        "完整分层见 audit.json 的 strata。test 仅做预定的总体描述，不用于选样和调参。"), "",
+        "| 数据集 | 工具数 | 调用数 | 参数类型 | 题数 |", "|---|---:|---:|---|---:|",
+    ]
+    for name in ("initial_train", "validation", "extension_pool", "dev", "test"):
+        for row in sorted(stats[name]["strata"], key=lambda x: -x["samples"])[:10]:
+            lines.append(f"| {name} | {row['tools']} | {row['calls']} | {', '.join(row['types']) or '无'} | {row['samples']} |")
     return "\n".join(lines)
 
 

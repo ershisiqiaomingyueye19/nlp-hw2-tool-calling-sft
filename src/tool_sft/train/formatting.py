@@ -5,15 +5,19 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
 from typing import Any
+
+from ..data.prompt import build_messages
 
 IM_START = "<|im_start|>"
 IM_END = "<|im_end|>"
 
 
 def render_chat(messages: list[dict[str, str]], add_generation_prompt: bool = False) -> str:
-    """Qwen ChatML 兜底渲染；有 tokenizer 时优先用 apply_chat_template。"""
+    """监督编码、推理共用同一份 ChatML 拼接。"""
     parts: list[str] = []
     for message in messages:
         role = message.get("role", "user")
@@ -22,6 +26,26 @@ def render_chat(messages: list[dict[str, str]], add_generation_prompt: bool = Fa
     if add_generation_prompt:
         parts.append(f"{IM_START}assistant\n")
     return "".join(parts)
+
+
+def template_hash(tokenizer: Any) -> str:
+    """使用固定探针同时覆盖课程提示拼接、ChatML、tokenizer 模板与实际 token。"""
+    messages = build_messages([{"name": "probe", "parameters": {}}], "hello")
+    prompt = render_chat(messages, add_generation_prompt=True)
+    ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
+    if hasattr(tokenizer, "apply_chat_template"):
+        actual = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
+        if ids != actual:
+            raise ValueError("推理和 tokenizer 模板的 prompt token 不一致")
+    payload = [tokenizer.chat_template, prompt, ids, tokenizer.convert_tokens_to_ids(IM_END)]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def verify_template(tokenizer: Any, expected: str) -> str:
+    actual = template_hash(tokenizer)
+    if expected != actual:
+        raise ValueError(f"模板指纹不匹配，配置 {expected}，实际 {actual}")
+    return actual
 
 
 @dataclass
@@ -35,17 +59,14 @@ class EncodedSample:
 
 def encode_supervised(tokenizer: Any, messages: list[dict[str, str]], max_length: int = 4096) -> EncodedSample:
     """编码一条样本，只在 assistant 回复（含结束标记）上计算 loss。"""
-    system = next((m["content"] for m in messages if m.get("role") == "system"), "")
-    user = next((m["content"] for m in messages if m.get("role") == "user"), "")
-    assistant = next((m["content"] for m in messages if m.get("role") == "assistant"), "")
+    if [m["role"] for m in messages] != ["system", "user", "assistant"]:
+        raise ValueError("预期单轮 system/user/assistant 样本")
+    assistant = messages[-1]["content"]
     if not assistant:
         raise ValueError("样本缺少 assistant 目标")
 
-    prompt_text = (
-        f"{IM_START}system\n{system}{IM_END}\n"
-        f"{IM_START}user\n{user}{IM_END}\n"
-        f"{IM_START}assistant\n"
-    )
+    prompt_text = render_chat(messages[:-1], add_generation_prompt=True)
+    # ms-swift 的 Qwen2.5 ChatML 把换行也纳入监督，不能为了检查末标记删掉它。
     answer_text = f"{assistant}{IM_END}\n"
 
     prompt_ids = tokenizer(prompt_text, add_special_tokens=False)["input_ids"]
@@ -53,13 +74,14 @@ def encode_supervised(tokenizer: Any, messages: list[dict[str, str]], max_length
     if not answer_ids:
         raise ValueError("assistant 段编码为空")
 
-    input_ids = (prompt_ids + answer_ids)[:max_length]
-    labels = ([-100] * len(prompt_ids) + answer_ids)[:max_length]
-    if all(label == -100 for label in labels):
-        raise ValueError("截断后没有监督 token；请增大 max_length 或缩短 prompt")
+    input_ids = prompt_ids + answer_ids
+    if len(input_ids) > max_length:
+        raise ValueError(f"样本长度 {len(input_ids)} 超过 {max_length}，不能截断监督目标")
+    labels = [-100] * len(prompt_ids) + answer_ids
 
     eos_id = tokenizer.convert_tokens_to_ids(IM_END)
-    if isinstance(eos_id, int) and eos_id >= 0 and eos_id not in labels:
+    suffix = [eos_id] + tokenizer("\n", add_special_tokens=False)["input_ids"]
+    if not isinstance(eos_id, int) or eos_id < 0 or labels[-len(suffix):] != suffix:
         raise ValueError("assistant 段缺少 <|im_end|> 结束标记")
 
     return EncodedSample(
@@ -73,21 +95,53 @@ def encode_supervised(tokenizer: Any, messages: list[dict[str, str]], max_length
 
 def preflight_check(tokenizer: Any, samples: list[dict[str, Any]], max_length: int = 4096) -> dict[str, Any]:
     """开训前抽检：输入拼接、监督范围、EOS 位置。"""
+    if not samples:
+        raise ValueError("没有可检查的样本")
     reports: list[dict[str, Any]] = []
     for sample in samples:
         messages = sample["messages"] if isinstance(sample, dict) else sample
         encoded = encode_supervised(tokenizer, messages, max_length)
         supervised = [token for token in encoded.labels if token != -100]
+        if hasattr(tokenizer, "apply_chat_template"):
+            expected = tokenizer.apply_chat_template(messages[:-1], tokenize=True, add_generation_prompt=True)
+            if expected != encoded.input_ids[:encoded.prompt_tokens]:
+                raise ValueError("训练样本与 tokenizer 的生成起点不一致")
         reports.append(
             {
                 "prompt_tokens": encoded.prompt_tokens,
                 "answer_tokens": encoded.answer_tokens,
                 "supervised_tokens": len(supervised),
                 "only_assistant_supervised": encoded.labels[: encoded.prompt_tokens] == [-100] * encoded.prompt_tokens,
-                "ends_with_im_end": tokenizer.convert_tokens_to_ids(IM_END) == supervised[-1]
-                if supervised
-                else False,
+                "ends_with_im_end": tokenizer.decode(supervised, skip_special_tokens=False).endswith(IM_END + "\n"),
+                "supervised_suffix": IM_END + "\n",
                 "decoded_assistant": tokenizer.decode(supervised, skip_special_tokens=False)[:400],
             }
         )
-    return {"checked": len(reports), "reports": reports}
+    return {"checked": len(reports), "template_hash": template_hash(tokenizer), "reports": reports}
+
+
+def check_swift_dataset(tokenizer, rows, model: str, revision: str, max_length: int, loss_scale: str):
+    """对比真实 ms-swift 训练路径的输入和标签，逐行核实模板、监督范围和长度。"""
+    from importlib.metadata import version
+    from pathlib import Path
+
+    from huggingface_hub import snapshot_download
+    from swift.llm import get_model_tokenizer, get_template
+
+    model_dir = model if Path(model).is_dir() else snapshot_download(model, revision=revision, local_files_only=True)
+    _, processor = get_model_tokenizer(model_dir, model_type="qwen2_5", load_model=False, use_hf=True)
+    template = get_template("qwen2_5", processor, max_length=max_length, loss_scale=loss_scale)
+    template.set_mode("train")
+    lengths = []
+    for line, row in enumerate(rows, 1):
+        expected = encode_supervised(tokenizer, row["messages"], max_length)
+        actual = template.encode(row)
+        for key in ("input_ids", "labels"):
+            if actual[key] != getattr(expected, key):
+                raise ValueError(f"第 {line} 行 ms-swift {key} 不匹配")
+        lengths.append(len(actual["input_ids"]))
+    return {
+        "ms_swift": version("ms-swift"), "template": "qwen2_5", "matched": len(rows),
+        "max_length": max_length, "longest_line": lengths.index(max(lengths)) + 1,
+        "max_tokens": max(lengths), "lengths": lengths,
+    }
