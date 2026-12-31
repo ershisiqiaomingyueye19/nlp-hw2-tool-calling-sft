@@ -2,7 +2,9 @@
 
 在 `Qwen/Qwen2.5-0.5B` 上做课程作业二的三阶段实验：先看原始 Base 在诊断集上的表现，再用 2,000 条初始数据做首次监督微调，然后按错误改数据重训，最后在测试集上统一对照。推理和判分自己实现，三阶段共用同一套提示拼接、贪心解码和判分规则。
 
-甲负责的实验入口和复现步骤见 [阶段一记录](docs/stage1.md)。真实 Base 在剔除 quick100 后答对 113/400，格式失败 111/400。分项与选做对照见 [报告初稿](docs/甲_阶段一报告初稿.md)。后续 LoRA 和 test 结果须在对应轮次补充。
+甲负责的实验入口和复现步骤见 [阶段一记录](docs/stage1.md)。真实 Base 在剔除 quick100 后答对 113/400，格式失败 111/400。分项与选做对照见 [报告初稿](docs/甲_阶段一报告初稿.md)。
+
+乙负责的阶段二记录见 [阶段二记录](docs/stage2.md)，报告草稿见 [阶段二报告初稿](docs/乙_阶段二报告初稿.md)。阶段二数据版本为完整 2,000 条，LoRA（r=8、α=16、3 轮、有效批 16，为适配 8G 显存按预案降到 batch 2/累积 8、max_length 2048 并开梯度检查点）在 RTX 4060 8G 上训练 0.30 GPU 时，best 检查点 `checkpoint-250`；诊断集（400 题）答对 125/400（31.25%），格式失败 115/400。阶段二的 10 条错例回查在 `outputs/handoff_stage2/`，交接给阶段三的三条假设见 `docs/stage2.md` §9.3。test 终评留给后续轮次。
 
 ## 1. 作业要求与本仓库的对应
 
@@ -264,7 +266,7 @@ python -m tool_sft.cli infer --config configs/stage2_lora.yaml --split test \
 | 五类错误判分与二分图匹配 | 已实现，Mock dev 400 条跑通 |
 | 错例统计 | 已实现（类别频次 + 训练集 query 同构提示）；阶段二错例回查见 `scripts/review_stage2.py` |
 | 训练记录七项 | 已接 CLI：`train` 把墙钟时间写进 `.meta.json`，`ledger` 子命令数参数、算 GPU 时并落 `outputs/ledger_<stage>.json` |
-| 真实训练与真实推理 | Base 诊断评测使用本地真实权重。LoRA 训练和 test 终评留给后续轮次，权重和预测不入库 |
+| 真实训练与真实推理 | Base 与阶段二 LoRA 都已用本地真实权重跑通（阶段二 0.30 GPU 时，best `checkpoint-250`，dev 125/400）；test 终评留给后续轮次，权重和预测不入库 |
 | adapter 推理 | 已实现（`infer --adapter`，peft 挂载） |
 | 数据泄漏 n-gram 检查 | 只做 query 精确重合，n-gram 待补 |
 
