@@ -120,6 +120,33 @@ def preflight_check(tokenizer: Any, samples: list[dict[str, Any]], max_length: i
     return {"checked": len(reports), "template_hash": template_hash(tokenizer), "reports": reports}
 
 
+def count_supervised_tokens(tokenizer, rows: list[dict[str, Any]], max_length: int = 4096) -> dict[str, Any]:
+    """全量统计有效训练 token（label != -100 的计数），供训练记录第七项使用。"""
+    if not rows:
+        raise ValueError("没有可统计的样本")
+    supervised = 0
+    answer_tokens: list[int] = []
+    prompt_tokens: list[int] = []
+    for line, row in enumerate(rows, 1):
+        messages = row["messages"] if isinstance(row, dict) else row
+        encoded = encode_supervised(tokenizer, messages, max_length)
+        # label 掩码下只有 assistant 段参与 loss；这里直接数 labels 而非重算一遍
+        supervised += sum(1 for label in encoded.labels if label != -100)
+        answer_tokens.append(encoded.answer_tokens)
+        prompt_tokens.append(encoded.prompt_tokens)
+    lengths = [p + a for p, a in zip(prompt_tokens, answer_tokens)]
+    return {
+        "samples": len(rows),
+        "supervised_tokens": supervised,
+        "mean_supervised_tokens": round(supervised / len(rows), 2),
+        "max_tokens": max(lengths),
+        "longest_line": lengths.index(max(lengths)) + 1,
+        "mean_prompt_tokens": round(sum(prompt_tokens) / len(rows), 2),
+        "mean_answer_tokens": round(sum(answer_tokens) / len(rows), 2),
+        "max_length": max_length,
+    }
+
+
 def check_swift_dataset(tokenizer, rows, model: str, revision: str, max_length: int, loss_scale: str):
     """对比真实 ms-swift 训练路径的输入和标签，逐行核实模板、监督范围和长度。"""
     from importlib.metadata import version

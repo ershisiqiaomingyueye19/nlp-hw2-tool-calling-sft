@@ -127,6 +127,42 @@ def assert_same_base(configs: list[Config]) -> None:
         raise ValueError("三阶段推理设置不一致")
 
 
+def find_adapter_dir(path: str | Path) -> Path | None:
+    """在 ms-swift 输出目录里定位可推理的 adapter。
+
+    swift 会把产物写到 `output_dir/v0-<时间戳>/checkpoint-<step>/`，best 记录在
+    `trainer_state.json` 的 `best_model_checkpoint` 里。这里按这个顺序找：
+    路径本身带 adapter_config.json → 用它；否则读 trainer_state → 否则取最新的
+    checkpoint 目录。找不到返回 None，由调用方决定报错还是回退。
+    """
+    root = Path(path)
+    if not root.exists():
+        return None
+    if (root / "adapter_config.json").is_file():
+        return root
+    for state_file in sorted(root.rglob("trainer_state.json")):
+        try:
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        best = state.get("best_model_checkpoint")
+        if best and (Path(best) / "adapter_config.json").is_file():
+            return Path(best)
+    candidates = [c.parent for c in root.rglob("adapter_config.json")]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda candidate: candidate.stat().st_mtime)
+
+
+def find_train_log(output_dir: str | Path) -> Path | None:
+    """毫秒级日志：swift 把 logging.jsonl 写在 `output_dir/v0-<时间戳>/` 下。"""
+    root = Path(output_dir)
+    if not root.exists():
+        return None
+    logs = sorted(root.rglob("logging.jsonl"), key=lambda candidate: candidate.stat().st_mtime)
+    return logs[-1] if logs else None
+
+
 def build_command(swift_config_path: str | Path) -> list[str]:
     return [sys.executable, "-m", "swift.cli.main", "sft", "--config", str(swift_config_path)]
 

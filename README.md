@@ -57,7 +57,7 @@ nlp-hw2-tool-calling-sft/
 │   ├── train/
 │   │   ├── formatting.py      # ChatML、只对 assistant 计 loss、EOS 断言
 │   │   ├── sft.py             # ms-swift 配置生成与同起点断言
-│   │   └── ledger.py          # 训练记录七项（当前未接 CLI）
+│   │   └── ledger.py          # 训练记录七项（`ledger` 子命令落盘）
 │   ├── inference/generate.py  # 固定贪心推理 / Mock
 │   ├── eval/
 │   │   ├── parser.py          # 七类解析边界
@@ -262,8 +262,8 @@ python -m tool_sft.cli infer --config configs/stage2_lora.yaml --split test \
 | 固定贪心推理 | 已实现（`HFGenerator`）；无 GPU 时用 `--mock` 跑流程 |
 | 七类解析边界 | 已实现，10 个单测覆盖 |
 | 五类错误判分与二分图匹配 | 已实现，Mock dev 400 条跑通 |
-| 错例统计 | 已实现（类别频次 + 训练集 query 同构提示） |
-| 训练记录七项 | 有 `train/ledger.py`，但还没接进 CLI |
+| 错例统计 | 已实现（类别频次 + 训练集 query 同构提示）；阶段二错例回查见 `scripts/review_stage2.py` |
+| 训练记录七项 | 已接 CLI：`train` 把墙钟时间写进 `.meta.json`，`ledger` 子命令数参数、算 GPU 时并落 `outputs/ledger_<stage>.json` |
 | 真实训练与真实推理 | Base 诊断评测使用本地真实权重。LoRA 训练和 test 终评留给后续轮次，权重和预测不入库 |
 | adapter 推理 | 已实现（`infer --adapter`，peft 挂载） |
 | 数据泄漏 n-gram 检查 | 只做 query 精确重合，n-gram 待补 |

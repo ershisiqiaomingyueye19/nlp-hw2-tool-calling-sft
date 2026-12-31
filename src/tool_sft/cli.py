@@ -34,8 +34,30 @@ from .inference.generate import (
     save_predictions,
 )
 from .schemas import BenchmarkItem
-from .train.formatting import check_swift_dataset, preflight_check, verify_template
-from .train.sft import assert_same_base, meta_path, run_swift, write_swift_config
+from .train.formatting import (
+    check_swift_dataset,
+    count_supervised_tokens,
+    preflight_check,
+    verify_template,
+)
+from .train.ledger import (
+    build_ledger,
+    count_parameters,
+    count_trainable_params,
+    gpu_hours,
+    missing_fields,
+    peak_memory_from_smi,
+    peak_memory_gib,
+    write_ledger,
+)
+from .train.sft import (
+    assert_same_base,
+    find_adapter_dir,
+    find_train_log,
+    meta_path,
+    run_swift,
+    write_swift_config,
+)
 from .utils.logging import setup_logging
 
 
@@ -127,20 +149,125 @@ def _cmd_train(args: argparse.Namespace) -> int:
     if args.execute and not validation.is_file():
         raise FileNotFoundError(f"未找到公共验证集 {validation}")
     path = write_swift_config(config, args.dataset, args.output_dir, args.stage, args.out, validation)
+    started = datetime.now(timezone.utc)
+    tick = time.perf_counter()
     code = run_swift(path, execute=args.execute)
+    wall_seconds = time.perf_counter() - tick
+    finished = datetime.now(timezone.utc)
+    # 算力开销只能从真实运行取：把墙钟时间写进 sidecar，ledger 子命令直接读。
+    meta_file = meta_path(path)
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    meta.update(
+        execute=bool(args.execute),
+        exit_code=code,
+        started_utc=started.isoformat(),
+        finished_utc=finished.isoformat(),
+        wall_seconds=round(wall_seconds, 1),
+        gpus=int(args.gpus),
+        train_log=args.train_log or _default_train_log(args.output_dir),
+    )
+    meta_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     print(
         json.dumps(
             {
                 "swift_config": str(path),
-                "meta": str(meta_path(path)),
+                "meta": str(meta_file),
                 "execute": args.execute,
                 "exit_code": code,
+                "wall_seconds": round(wall_seconds, 1),
             },
             ensure_ascii=False,
             indent=2,
         )
     )
     return code
+
+
+def _default_train_log(output_dir: str) -> str:
+    """swift 把 logging.jsonl 写在 output_dir/v0-<时间戳>/ 下，递归找最新的那个。"""
+    log = find_train_log(output_dir)
+    return str(log) if log else ""
+
+
+def _count_valid_tokens(config, rows: list[dict]) -> dict:
+    """按 label 掩码全量统计有效训练 token；没有 transformers/tokenizer 时返回空。"""
+    try:
+        from transformers import AutoTokenizer
+    except ImportError:
+        return {"supervised_tokens": 0, "source": "未统计：环境缺少 transformers"}
+    tokenizer = AutoTokenizer.from_pretrained(
+        config.get("model.base"), revision=config.get("model.revision")
+    )
+    verify_template(tokenizer, config.get("model.template_hash"))
+    stats = count_supervised_tokens(tokenizer, rows, int(config.get("train.max_length", 4096)))
+    source = (
+        f"按 formatting.encode_supervised 统计 label!=-100；共 {stats['samples']} 条，"
+        f"均值 {stats['mean_supervised_tokens']} token/条，最长 {stats['max_tokens']} token"
+        f"（第 {stats['longest_line']} 行）"
+    )
+    return {**stats, "source": source}
+
+
+def _cmd_ledger(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    rows = read_jsonl(args.dataset)
+    dataset_sha256 = hashlib.sha256(Path(args.dataset).read_bytes()).hexdigest()
+
+    if args.valid_tokens:
+        valid_tokens, source = args.valid_tokens, "命令行 --valid-tokens 指定"
+    else:
+        token_stats = _count_valid_tokens(config, rows)
+        valid_tokens, source = token_stats["supervised_tokens"], token_stats["source"]
+
+    trainable = total = 0
+    adapter = args.adapter
+    if adapter:
+        # 指向 swift 输出目录时先定位到 best 检查点，找不到就按给定路径直接数
+        resolved = find_adapter_dir(adapter)
+        adapter = str(resolved) if resolved else adapter
+        trainable = count_trainable_params(adapter)
+    if args.model_dir:
+        total = count_parameters(args.model_dir)
+    if adapter and total:
+        total += trainable
+
+    wall_seconds, gpus, peak_gib = float(args.wall_seconds or 0.0), int(args.gpus), 0.0
+    if args.meta:
+        meta = json.loads(Path(args.meta).read_text(encoding="utf-8"))
+        wall_seconds = wall_seconds or float(meta.get("wall_seconds") or 0.0)
+        gpus = int(args.gpus or meta.get("gpus") or 1)
+        peak_gib = peak_memory_gib(meta.get("train_log") or "")
+    if args.train_log:
+        peak_gib = max(peak_gib, peak_memory_gib(args.train_log))
+    if args.gpu_mem_log:
+        peak_gib = max(peak_gib, peak_memory_from_smi(args.gpu_mem_log))
+
+    ledger = build_ledger(
+        config,
+        sample_count=len(rows),
+        valid_tokens=valid_tokens,
+        trainable_params=trainable,
+        total_params=total,
+        gpu_hours=gpu_hours(wall_seconds, gpus),
+        stage=args.stage,
+        dataset=args.dataset,
+        dataset_sha256=dataset_sha256,
+        adapter=adapter,
+        wall_seconds=wall_seconds,
+        peak_gib=peak_gib,
+        valid_tokens_source=source,
+        gpus=gpus,
+    )
+    out = write_ledger(ledger, args.out)
+    absent = missing_fields(ledger)
+    print(
+        json.dumps(
+            {"ledger": str(out), "absent": absent, "config_fingerprint": config.fingerprint()},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
 
 
 def _cmd_infer(args: argparse.Namespace) -> int:
@@ -166,6 +293,13 @@ def _cmd_infer(args: argparse.Namespace) -> int:
         raise ValueError(f"冻结提示与实际拼接不一致，实际指纹 {prompt_hash}")
     if args.limit:
         items = items[: args.limit]
+    # --adapter 可以直接指 swift 输出目录，这里定位到 best 检查点后再挂载
+    adapter_path = args.adapter
+    if args.adapter:
+        resolved = find_adapter_dir(args.adapter)
+        if resolved is None:
+            raise FileNotFoundError(f"在 {args.adapter} 下没有找到 adapter（adapter_config.json）")
+        adapter_path = str(resolved)
     if args.mock:
         generator = MockGenerator()
     else:
@@ -179,14 +313,14 @@ def _cmd_infer(args: argparse.Namespace) -> int:
             sample_seed=args.sample_seed,
             max_new_tokens=int(config.get("inference.max_new_tokens", 512)),
             batch_size=int(config.get("inference.batch_size", 8)),
-            adapter_path=args.adapter or None,
+            adapter_path=adapter_path or None,
         )
     tick = time.perf_counter()
     predictions = run_inference(items, generator, mode, examples)
     elapsed = time.perf_counter() - tick
     save_predictions(predictions, args.out)
     meta = {
-        "started_utc": started, "seconds": elapsed, "model": model, "adapter": args.adapter,
+        "started_utc": started, "seconds": elapsed, "model": model, "adapter": adapter_path,
         "revision": config.get("model.revision"), "template_hash": config.get("model.template_hash"),
         "split": args.split, "count": len(items), "mock": args.mock, "prompt_mode": mode,
         "constrained": args.constrained,
@@ -290,7 +424,24 @@ def main(argv: list[str] | None = None) -> int:
     train_parser.add_argument("--stage", default="stage2")
     train_parser.add_argument("--out", default="outputs/swift_config.yaml", help="ms-swift 配置（YAML）；同目录另写一份 .meta.json 记录指纹与模板 hash")
     train_parser.add_argument("--execute", action="store_true")
+    train_parser.add_argument("--gpus", type=int, default=1, help="卡数，计入 GPU 时")
+    train_parser.add_argument("--train-log", default="", help="ms-swift 日志 logging.jsonl，默认取输出目录下的同名文件")
     train_parser.set_defaults(func=_cmd_train)
+
+    ledger_parser = sub.add_parser("ledger", help="训练记录七项（写 outputs/ledger_<stage>.json）")
+    ledger_parser.add_argument("--config", default="configs/stage2_lora.yaml")
+    ledger_parser.add_argument("--dataset", required=True, help="实际用于训练的 jsonl")
+    ledger_parser.add_argument("--adapter", default="", help="adapter 目录（用于数可训练参数）")
+    ledger_parser.add_argument("--model-dir", default="", help="Base 权重目录（用于数总参数）")
+    ledger_parser.add_argument("--meta", default="", help="train 写出的 *.meta.json（取墙钟时间与卡数）")
+    ledger_parser.add_argument("--train-log", default="", help="ms-swift logging.jsonl（取显存峰值）")
+    ledger_parser.add_argument("--gpu-mem-log", default="", help="nvidia-smi 采样日志（memory.used，MiB）")
+    ledger_parser.add_argument("--stage", default="stage2")
+    ledger_parser.add_argument("--valid-tokens", type=int, default=0, help="直接指定有效 token 数，跳过 tokenizer 统计")
+    ledger_parser.add_argument("--wall-seconds", type=float, default=0.0, help="直接指定训练墙钟时间")
+    ledger_parser.add_argument("--gpus", type=int, default=0, help="卡数；0 表示取 meta")
+    ledger_parser.add_argument("--out", default="", help="默认 outputs/ledger_<stage>.json")
+    ledger_parser.set_defaults(func=_cmd_ledger)
 
     infer_parser = sub.add_parser("infer", help="批量推理（默认固定贪心）")
     infer_parser.add_argument("--config", default="configs/stage1_base.yaml")

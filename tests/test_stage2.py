@@ -1,0 +1,110 @@
+"""阶段二辅助：swift 产物定位（adapter / logging.jsonl）与显存采样。"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from tool_sft.cli import main as cli_main
+from tool_sft.data.io import write_jsonl
+from tool_sft.train.ledger import peak_memory_from_smi
+from tool_sft.train.sft import find_adapter_dir, find_train_log
+
+
+def _adapter_dir(path):
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "adapter_config.json").write_text(json.dumps({"r": 8, "lora_alpha": 16}), encoding="utf-8")
+    return path
+
+
+def test_find_adapter_dir_prefers_best_checkpoint(tmp_path):
+    run = tmp_path / "checkpoints" / "v0-20260101-000000"
+    _adapter_dir(run / "checkpoint-100")  # 早停点也在，但不是 best
+    best = _adapter_dir(run / "checkpoint-200")
+    (best / "trainer_state.json").write_text(
+        json.dumps({"best_model_checkpoint": str(best), "best_metric": 1.23}), encoding="utf-8"
+    )
+    assert find_adapter_dir(tmp_path / "checkpoints") == best
+    assert find_adapter_dir(best) == best  # 已经是检查点目录时原样返回
+
+
+def test_find_adapter_dir_falls_back_to_newest(tmp_path):
+    other = _adapter_dir(tmp_path / "ckpt" / "checkpoint-1")
+    newer = _adapter_dir(tmp_path / "ckpt" / "checkpoint-2")
+    import os
+    import time
+
+    os.utime(other / "adapter_config.json", (time.time() - 3600, time.time() - 3600))
+    assert find_adapter_dir(tmp_path / "ckpt") == newer
+
+
+def test_find_adapter_dir_returns_none_without_adapter(tmp_path):
+    (tmp_path / "checkpoints").mkdir()
+    assert find_adapter_dir(tmp_path / "checkpoints") is None
+    assert find_adapter_dir(tmp_path / "absent") is None
+
+
+def test_find_train_log_takes_latest_nested(tmp_path):
+    run = tmp_path / "checkpoints" / "v0-20260101-000000"
+    run.mkdir(parents=True)
+    log = run / "logging.jsonl"
+    log.write_text(json.dumps({"loss": 1.0}) + "\n", encoding="utf-8")
+    # swift 把日志放在 v0-<时间戳>/ 下，不是 output_dir 正下方
+    assert find_train_log(tmp_path / "checkpoints") == log
+    assert find_train_log(tmp_path / "absent") is None
+
+
+def test_peak_memory_from_smi_uses_max_mib(tmp_path):
+    log = tmp_path / "gpu_mem.log"
+    log.write_text("1200\n4300\n1700,\n", encoding="utf-8")
+    assert peak_memory_from_smi(log) == pytest.approx(4300 / 1024, abs=1e-3)
+    assert peak_memory_from_smi(tmp_path / "absent.log") == 0.0
+
+
+def _package(root):
+    (root / "benchmark").mkdir(parents=True, exist_ok=True)
+    tools = [{"name": "math.factorial", "parameters": {"required": ["n"]}}]
+    write_jsonl(
+        root / "benchmark" / "dev_questions.jsonl",
+        [{"id": "simple_0", "question": [[{"role": "user", "content": "factorial of 5"}]], "function": tools}],
+    )
+    write_jsonl(
+        root / "benchmark" / "dev_answers.jsonl",
+        [{"id": "simple_0", "ground_truth": [{"math.factorial": {"n": [5]}}]}],
+    )
+    (root / "benchmark" / "quick100_ids.csv").write_text("sample_id\n", encoding="utf-8")
+    (root / "train").mkdir(exist_ok=True)
+    write_jsonl(root / "train" / "initial_train.jsonl", [])
+    return root
+
+
+def test_infer_rejects_adapter_dir_without_adapter(tmp_path, monkeypatch):
+    import shutil
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "configs").mkdir()
+    for name in ("stage2_lora.yaml", "eval.yaml"):
+        shutil.copy(repo / "configs" / name, tmp_path / "configs" / name)
+    package = _package(tmp_path / "student_package")
+    empty = tmp_path / "checkpoints" / "stage2"
+    empty.mkdir(parents=True)
+
+    with pytest.raises(FileNotFoundError, match="没有找到 adapter"):
+        cli_main(
+            [
+                "infer",
+                "--config",
+                "configs/stage2_lora.yaml",
+                "--data-dir",
+                str(package),
+                "--split",
+                "dev",
+                "--adapter",
+                str(empty),
+                "--out",
+                str(tmp_path / "outputs" / "pred.jsonl"),
+            ]
+        )
