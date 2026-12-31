@@ -142,6 +142,10 @@ def find_adapter_dir(path: str | Path) -> Path | None:
         return None
     if (root / "adapter_config.json").is_file():
         return root
+    # 每个 checkpoint-N 目录都有自己的 trainer_state.json，里面记的是“当时”的 best；
+    # 要取训练结束时最新那份（global_step 最大）的 best_model_checkpoint，
+    # 否则会按目录名顺序拿到最早的 checkpoint。
+    best_states: list[tuple[int, Path]] = []
     for state_file in sorted(root.rglob("trainer_state.json")):
         try:
             state = json.loads(state_file.read_text(encoding="utf-8"))
@@ -149,7 +153,9 @@ def find_adapter_dir(path: str | Path) -> Path | None:
             continue
         best = state.get("best_model_checkpoint")
         if best and (Path(best) / "adapter_config.json").is_file():
-            return Path(best)
+            best_states.append((int(state.get("global_step") or 0), Path(best)))
+    if best_states:
+        return max(best_states, key=lambda row: row[0])[1]
     candidates = [c.parent for c in root.rglob("adapter_config.json")]
     if not candidates:
         return None

@@ -138,6 +138,8 @@ def count_supervised_tokens(tokenizer, rows: list[dict[str, Any]], max_length: i
     return {
         "samples": len(rows),
         "supervised_tokens": supervised,
+        "total_prompt_tokens": sum(prompt_tokens),
+        "total_answer_tokens": sum(answer_tokens),
         "mean_supervised_tokens": round(supervised / len(rows), 2),
         "max_tokens": max(lengths),
         "longest_line": lengths.index(max(lengths)) + 1,

@@ -213,11 +213,17 @@ def _cmd_ledger(args: argparse.Namespace) -> int:
     rows = read_jsonl(args.dataset)
     dataset_sha256 = hashlib.sha256(Path(args.dataset).read_bytes()).hexdigest()
 
+    tokens_per_epoch: dict = {}
     if args.valid_tokens:
         valid_tokens, source = args.valid_tokens, "命令行 --valid-tokens 指定"
     else:
         token_stats = _count_valid_tokens(config, rows)
         valid_tokens, source = token_stats["supervised_tokens"], token_stats["source"]
+        tokens_per_epoch = {
+            "提示token": token_stats.get("total_prompt_tokens", 0),
+            "监督token": token_stats.get("supervised_tokens", 0),
+            "最长样本": token_stats.get("max_tokens"),
+        }
 
     trainable = total = 0
     adapter = args.adapter
@@ -256,6 +262,7 @@ def _cmd_ledger(args: argparse.Namespace) -> int:
         wall_seconds=wall_seconds,
         peak_gib=peak_gib,
         valid_tokens_source=source,
+        tokens_per_epoch=tokens_per_epoch,
         gpus=gpus,
     )
     out = write_ledger(ledger, args.out)

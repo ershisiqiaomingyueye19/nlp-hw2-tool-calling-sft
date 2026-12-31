@@ -127,9 +127,13 @@ def build_ledger(
     wall_seconds: float = 0.0,
     peak_gib: float = 0.0,
     valid_tokens_source: str = "",
+    tokens_per_epoch: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     train = config.get("train", {})
+    epochs = int(train.get("num_train_epochs", 3) or 1)
     ratio = round(trainable_params / total_params, 6) if total_params else 0.0
+    # valid_tokens 传的是单轮的有效 token 数；训练总有效 token 还要乘轮数
+    total_valid = valid_tokens * epochs
     ledger: dict[str, Any] = {
         "训练目标": train.get("train_type", "lora"),
         "参与_loss_token范围": (
@@ -148,14 +152,20 @@ def build_ledger(
             "dataset": dataset,
             "dataset_sha256": dataset_sha256,
         },
-        "训练轮数": train.get("num_train_epochs", 3),
+        "训练轮数": epochs,
         "算力开销": {
             "gpu_hours": gpu_hours,
             "gpus": max(int(gpus), 1),
             "wall_seconds": round(wall_seconds, 1),
             "peak_memory_gib": peak_gib,
         },
-        "有效训练token数": valid_tokens,
+        "有效训练token数": total_valid,
+        "有效token明细": {
+            "单轮有效token": valid_tokens,
+            "轮数": epochs,
+            "总计": total_valid,
+            "数据集token": tokens_per_epoch or {},
+        },
         "有效token统计口径": valid_tokens_source,
         "stage": stage,
         "base": config.get("model.base"),

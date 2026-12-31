@@ -107,7 +107,7 @@ def test_build_ledger_has_all_seven_fields(tmp_path):
     ledger = build_ledger(
         config,
         sample_count=2000,
-        valid_tokens=3600000,
+        valid_tokens=1_200_000,  # 单轮有效 token
         trainable_params=2_000_000,
         total_params=500_000_000,
         gpu_hours=2.5,
@@ -133,7 +133,10 @@ def test_build_ledger_has_all_seven_fields(tmp_path):
     assert ledger["数据规模"]["samples"] == 2000
     assert ledger["训练轮数"] == 3
     assert ledger["算力开销"]["gpu_hours"] == 2.5
-    assert ledger["有效训练token数"] == 3600000
+    # 记录里报的是训练总有效 token = 单轮 × 轮数
+    assert ledger["有效训练token数"] == 3_600_000
+    assert ledger["有效token明细"]["单轮有效token"] == 1_200_000
+    assert ledger["有效token明细"]["轮数"] == 3
     assert ledger["config_fingerprint"] == config.fingerprint()
     assert missing_fields(ledger) == []
 
@@ -188,7 +191,7 @@ def test_write_ledger_writes_json_and_markdown(tmp_path):
     ledger = build_ledger(_stage_config(tmp_path), sample_count=10, valid_tokens=5, gpu_hours=0.1)
     out = write_ledger(ledger, tmp_path / "ledger_stage2.json")
     assert out.name == "ledger_stage2.json"
-    assert json.loads(out.read_text(encoding="utf-8"))["有效训练token数"] == 5
+    assert json.loads(out.read_text(encoding="utf-8"))["有效训练token数"] == 15  # 单轮 5 × 3 轮
     markdown = out.with_suffix(".md").read_text(encoding="utf-8")
     assert "训练记录（未标注阶段）" in markdown
     assert "待补字段" in markdown  # 缺可训练参数时要在报告里显式提示
@@ -267,7 +270,8 @@ def test_ledger_cli_counts_params_and_uses_meta(tmp_path):
     assert params["total"] == 100 + 256  # Base 加 adapter，adapter 自身也算进总量
     assert ledger["算力开销"]["gpu_hours"] == pytest.approx(1.0)
     assert ledger["算力开销"]["peak_memory_gib"] == pytest.approx(6.5)
-    assert ledger["有效训练token数"] == 1234
+    assert ledger["有效训练token数"] == 1234 * 3  # 单轮 1234 × 3 轮
+    assert ledger["有效token明细"]["单轮有效token"] == 1234
     assert ledger["数据规模"]["samples"] == 3
     assert ledger["数据规模"]["dataset_sha256"]
     assert ledger["stage"] == "stage2"
