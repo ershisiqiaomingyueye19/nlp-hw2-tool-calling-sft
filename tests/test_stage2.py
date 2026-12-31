@@ -108,3 +108,37 @@ def test_infer_rejects_adapter_dir_without_adapter(tmp_path, monkeypatch):
                 str(tmp_path / "outputs" / "pred.jsonl"),
             ]
         )
+
+
+def test_swift_config_carries_gradient_checkpointing(tmp_path):
+    """8G 显存预案里开了梯度检查点，这个开关必须真的写进 swift 配置。"""
+    import yaml
+
+    from tool_sft.config import load_config
+    from tool_sft.train.sft import SWIFT_KEYS, build_swift_config
+
+    path = tmp_path / "stage2_lora.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "model": {"base": "Qwen/Qwen2.5-0.5B", "revision": "rev1", "template_hash": "tpl"},
+                "train": {
+                    "train_type": "lora",
+                    "per_device_batch_size": 2,
+                    "gradient_accumulation_steps": 8,
+                    "max_length": 2048,
+                    "gradient_checkpointing": True,
+                },
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    payload = build_swift_config(load_config(path), "data/train.jsonl", "checkpoints/stage2", "stage2")
+    assert payload["gradient_checkpointing"] is True
+    assert payload["per_device_train_batch_size"] == 2
+    assert payload["gradient_accumulation_steps"] == 8
+    assert payload["max_length"] == 2048
+    assert set(payload) <= set(SWIFT_KEYS)
+    # 默认关闭时也要显式写 false，避免落到框架默认值上
+    assert "gradient_checkpointing" in payload

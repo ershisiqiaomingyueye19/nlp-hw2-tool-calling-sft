@@ -82,7 +82,8 @@ csv 顺序与课程包 `initial_train.jsonl` 一致，`sha256 = 061f8c6b416271d8
 .venv/bin/python -m swift.cli.main sft --config outputs/swift_stage2.yaml
 ```
 
-- 超参（两阶段写死同一份）：LoRA `r=8`、`alpha=16`、`dropout=0.05`、`lr=1e-4`、3 轮、batch 4 × 累积 4、`max_length=4096`、`packing=false`、`bfloat16`。
+- 超参（两阶段写死同一份）：LoRA `r=8`、`alpha=16`、`dropout=0.05`、`lr=1e-4`、3 轮、**batch 2 × 累积 8（有效批 16）**、**`max_length=2048`**、**`gradient_checkpointing=true`**、`packing=false`、`bfloat16`。
+- **8G 显存预案（§9 触发）**：第一次用 `batch 4 × 累积 4 / max_length 4096` 在 RTX 4060 8G 上第 5 步 OOM——报错是 `logits.float()` 申请 4.02 GiB（`4 样本 × 1774 token × 151936 词表 × 4 字节`），当时显存采样峰值 7743 MiB。按预案改成 batch 2 × 累积 8，并按预案把 `max_length` 降到 2,048、额外打开梯度检查点；**有效批仍是 16，学习率、轮数、LoRA 配置一律不动**，两个阶段配置同步改（阶段三按同一份配置起步，只变数据）。改完重新跑 `preflight --check-swift`：2,000/2,000 仍与 ms-swift 模板一致，最长样本 2,014 token < 2,048，**没有任何样本被截断**，因此这次改动的只是显存占用与速度，不是数据或目标函数。
 - `assert_same_base` 校验三份配置的 base、revision、`template_hash` 与推理设置一致；多配置时还校验阶段二、三的 `train` 段完全相同。
 - 校验集用课程包自带的 `train/validation.jsonl`（200 条），`split_dataset_ratio=0`，按每轮 `eval_loss` 选点（`load_best_model_at_end`）。
 - 训练配置只写 ms-swift 认识的参数；配置指纹、模板 hash、数据集、输出目录、墙钟时间与卡数落在同目录的 `outputs/swift_stage2.meta.json`。

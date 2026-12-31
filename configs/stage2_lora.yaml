@@ -12,9 +12,10 @@ train:
   lora_dropout: 0.05
   learning_rate: 1.0e-4
   num_train_epochs: 3
-  per_device_batch_size: 4
-  gradient_accumulation_steps: 4
-  max_length: 4096
+  per_device_batch_size: 2      # 8G 显存预案：bs 4 时 logits.float() 申请 4 GiB OOM
+  gradient_accumulation_steps: 8  # 与 bs 2 配套，保持有效批 16
+  max_length: 2048              # 数据最长 2014 token，不截断
+  gradient_checkpointing: true
   packing: false
   torch_dtype: bfloat16
   loss_scale: default

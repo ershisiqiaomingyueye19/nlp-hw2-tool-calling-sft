@@ -43,6 +43,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "per_device_batch_size": 4,
         "gradient_accumulation_steps": 4,
         "max_length": 4096,
+        "gradient_checkpointing": False,
         "packing": False,
         "torch_dtype": "bfloat16",
         "loss_scale": "default",
