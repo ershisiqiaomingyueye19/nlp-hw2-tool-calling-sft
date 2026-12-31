@@ -140,7 +140,35 @@ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -l 5 > outputs/
 
 冒烟只用了 CPU（本机沙箱里看不到 `/dev/nvidia*`），真实训练需在带 GPU 的终端跑上面的命令。`torch_dtype: bfloat16` 在无 GPU 时报 `Your setup doesn't support bf16/gpu`，所以正式训练必须在有 CUDA 的环境执行；改成 float32 在 CPU 训会改动冻结配置，不作为主结果。CPU 上 8 条 dev 推理耗时约 69 秒，可作兜底但很慢。上述 `outputs/` 与 `checkpoints/` 产物都已删除，不入库。
 
-## 8. 结果与交接
+## 8. 训练结果
+
+训练在 RTX 4060 Laptop 8 GB 上跑完：`v0-20261231-185629`，375 步（每轮 125 步），墙钟 1,085.5 秒（约 18 分钟）。
+
+| 记录项（作业要求） | 值 | 来源 |
+|---|---|---|
+| 训练目标 | lora（r=8、α=16、dropout 0.05） | 配置快照 |
+| 参与 loss 的 token 范围 | 仅 assistant 段（prompt label=-100），含 <|im_end|> 与换行；loss_scale=default | 模板与 label 掩码，preflight 全量核对 |
+| 可训练参数比例 | 4,399,104 / 498,431,872 = **0.8826%** | adapter 与 Base 的 safetensors 张量数 |
+| 数据规模 | 2000 条（`sha256=061f8c6b416271d8…`），`packing=false` | stage2 版本 |
+| 训练轮数 | 3 | 配置 |
+| 算力开销 | **0.3015 GPU 时**（1 卡 × 1,085.5 秒），显存峰值 7.489 GiB（`nvidia-smi` 5 秒采样 218 个点，峰值 7669 MiB） | `swift_stage2.meta.json` + `gpu_mem_stage2.log` |
+| 有效训练 token 数 | **255,030**（单轮 85,010 × 3 轮；每轮另含提示 token 757,773） | label != -100 逐条统计 |
+
+> 分工文档 §3.4 原估“约 3.6M 监督 token”偏高：按 label 掩码实测单轮只有 85,010 个监督 token（平均 42.5 token/条），三轮共 255,030；每轮总 token（含提示）约 842,783。**注意这说明按 4,096 长度上限估算的开销会高估 14 倍**，报告里用实测值。
+
+训练曲线（`checkpoints/stage2/v0-20261231-185629/logging.jsonl`，76 条训练记录 + 3 次评估）：
+
+| 指标 | 值 |
+|---|---|
+| 首步 loss / 末步 loss | 1.052 → 0.219 |
+| 梯度范数（首 / 末 / 最大值） | 4.04 / 0.54 / 4.04 |
+| token 准确率（首 / 末） | 0.835 → 0.968 |
+| 验证集 eval_loss（轮 1 / 2 / 3） | 0.3029 / **0.2979** / 0.2998 |
+| 验证集 eval_token_acc（轮 1 / 2 / 3） | 0.9552 / 0.9568 / 0.9569 |
+
+`load_best_model_at_end` 选到 **`checkpoint-250`（第 2 轮末，eval_loss 0.2979）**，第 3 轮略升 0.0019，说明 3 轮已接近这个数据规模的上限——这就是后面“数据不足”这一判断的训练侧证据。阶段二 dev 推理一律用这个 best 检查点（`--adapter checkpoints/stage2` 自动定位到它）。
+
+## 9. 结果与交接
 
 三阶段结果表在本节填写：阶段二 dev 的总体/分类准确率与五类错误计数，以及 10 条错例的回查结论。
 
