@@ -257,3 +257,46 @@ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -l 5 > outputs/
 | 阶段二数据版本 | `data/versions/stage2/train.jsonl`、`manifest.json` |
 
 评审要点：阶段二与阶段三的脚本、提示、判分必须逐字相同，差异只允许出现在数据集与是否加载 adapter 上；`config_fingerprint` 只在 `build` 段不同时应视为"改了数据"以外的漂移，需要回滚重训。
+
+## 11. 续做指引（2026-12-31 状态存档）
+
+**乙部分必做已完成**：阶段二数据版本、训练环境、preflight、LoRA 训练、训练记录七项、dev 判分、10 条错例回查、文档与代码。工作树干净，全部提交在本地分支 `feat/stage2-sft`（未 push、未合并 `main`）。
+
+### 产物地图（均在本机，不入库）
+
+| 路径 | 内容 |
+|---|---|
+| `作业二_学生发放包-1/` | 课程数据包（已 gitignore） |
+| `data/versions/stage2/train.jsonl` + `manifest.json` | 阶段二数据 2,000 条，`sha256=061f8c6b…e442` |
+| `outputs/preflight_stage2.json` | 开训前检查（2,000/2,000 与 ms-swift 一致） |
+| `outputs/swift_stage2.yaml` + `.meta.json` | 训练配置与 sidecar（墙钟 1085.5 s、1 卡） |
+| `outputs/gpu_mem_stage2.log` | `nvidia-smi` 采样，峰值 7669 MiB |
+| `outputs/ledger_stage2.json` + `.md` | 训练记录七项 |
+| `outputs/pred_stage2_dev.jsonl` + `.meta.json` | 阶段二 dev 预测 500 条（CPU bf16 推理，best `checkpoint-250`） |
+| `outputs/metrics_stage2_dev.json` + `.attribution.json` | 400 题判分与错例统计 |
+| `outputs/handoff_stage2/cases.{jsonl,md}`、`verdicts.json`、`verification.json` | 10 条错例、人工判定、会话汇总 |
+| `checkpoints/stage2/v0-20261231-185629/` | 训练产物（best `checkpoint-250`） |
+| `.cache/hf/` | Qwen2.5-0.5B 离线权重（954 MB） |
+| `.venv/` | 训练环境（torch 2.14.1+cu126 / transformers 4.57.6 / peft 0.18.1 / ms-swift 3.12.6） |
+
+### 复现环境变量
+
+```bash
+export HF_HOME="$PWD/.cache/hf" TOOL_SFT_DATA_DIR="$PWD/作业二_学生发放包-1" HF_HUB_OFFLINE=1
+```
+
+### 下次继续时的待办
+
+1. （可选，消除疑点）在 GPU 终端复跑阶段二 dev 推理，与已有 CPU bf16 结果做逐题比对，写一致率：
+   ```bash
+   python -m tool_sft.cli infer --config configs/stage2_lora.yaml --split dev \
+     --adapter checkpoints/stage2 --out outputs/pred_stage2_dev_gpu.jsonl
+   ```
+2. 把“数据侧成因 vs 本次处理偏离”的定性说明补进报告“局限”（结论：写法错配、0 条空调用、工具名重合 22/458 都来自发放包本身，Base 复跑 10 条里 0 条出现包装；本次处理引入的偏离只有显存预案改动、CPU 推理、preflight 未比对工具定义写法）。
+3. **统稿**：把 `甲_阶段一报告初稿.md`、`乙_阶段二报告初稿.md`、丙的阶段三草稿合成 6–8 页，按分工 §8.8 的页数分配与“分工表 / AI 使用说明”合并。
+4. **终评 test**：等丙的阶段三数据与方案冻结后，三个模型（Base、stage2、stage3）在 test 750 条各跑一次，乙只跑 stage2 那一份；`test` 只跑一次，`infer` 有硬断言阻止在 test 上做调试。
+5. 交钱前检查：`git status` 干净、`outputs/` 与 `checkpoints/` 未入库、数据包未入库。
+
+### 本地提交历史
+
+`237ed70`（框架）→ `b0a999d`（方案对齐）→ `30cc3d5`（甲阶段一）→ `fa39808`（ledger 接 CLI + 回查脚本 + 文档）→ `4bfb84a`（真实 stage2 版本与 preflight）→ `2a20c61`（8G 显存预案）→ `694a780`（best 检查点与 token 按轮计）→ `9a094f5`（训练结果 + 报告初稿）→ `32ad3b0`（dev 判分与错例回查结论）→ `4bba1a8`（README）。
