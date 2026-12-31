@@ -53,7 +53,11 @@ Qwen/Qwen2.5-0.5B 的 revision 固定为 `060db6499f32faf8b98477b0a26969ef7d8b99
 .venv/bin/python -m tool_sft.cli build-data --out-dir data/versions --pool-count 0
 ```
 
-产出 `data/versions/stage2/train.jsonl` 与 `manifest.json`。**阶段二用全部 2,000 条**：甲在阶段一复核时用 ms-swift 3.12.6 逐条编码，最长的一条恰是 `line_1339`（52 次调用），含 `<|im_end|>` 与换行共 2,014 token，低于 4,096 上限，因此不按调用次数剔除样本（原方案"剔除后 1,999 条"已作废，见 [stage1.md](stage1.md)）。`manifest.json` 仍记 `high_call_ids`，作为审计信号保留。
+产出 `data/versions/stage2/train.jsonl` 与 `manifest.json`。本次产物：`sample_count = 2000`，
+csv 顺序与课程包 `initial_train.jsonl` 一致，`sha256 = 061f8c6b416271d886d584ccdb8dcd30666bc5c48dea93220e86310d2164e442`（数据集指纹，进报告）。
+调用次数分布 1 次 966 条、2 次 818 条、3 次 159 条、4 次 47 条、5 次 7 条、6 次 1 条、8 次 1 条、52 次 1 条；
+候选工具数分布 1 个 530 条、2 个 407 条、3 个 427 条、4 个 422 条、5 个 95 条、6 个 48 条、7 个 32 条、8 个 39 条。
+**阶段二用全部 2,000 条**：甲在阶段一复核时用 ms-swift 3.12.6 逐条编码，最长的一条恰是 `line_1339`（52 次调用），含 `<|im_end|>` 与换行共 2,014 token，低于 4,096 上限，因此不按调用次数剔除样本（原方案"剔除后 1,999 条"已作废，见 [stage1.md](stage1.md)）。`manifest.json` 仍记 `high_call_ids`，作为审计信号保留。
 
 ## 3. 开训前检查
 
@@ -63,7 +67,9 @@ Qwen/Qwen2.5-0.5B 的 revision 固定为 `060db6499f32faf8b98477b0a26969ef7d8b99
   --check-swift --out outputs/preflight_stage2.json
 ```
 
-抽 3 条确认三件事：system/user 拼接与 tokenizer 的生成起点一致；label 只在 assistant 段（含 `<|im_end|>` 与换行）；结束标记位置正确。`--check-swift` 会拿 ms-swift 的 `qwen2_5` 模板逐条比对全部样本的 `input_ids` 与 `labels`，不一致直接报错。结果里的 `template_hash` 已由甲回填进 `configs/*.yaml`。
+抽 3 条确认三件事：system/user 拼接与 tokenizer 的生成起点一致；label 只在 assistant 段（含 `<|im_end|>` 与换行）；结束标记位置正确。`--check-swift` 会拿 ms-swift 的 `qwen2_5` 模板逐条比对全部样本的 `input_ids` 与 `labels`，不一致直接报错。
+
+本次结果（`outputs/preflight_stage2.json`）：**2,000/2,000 条**与 ms-swift 3.12.6 的 `qwen2_5` 模板编码完全一致；最长样本为第 1339 行（`line_1339`），`2014` token，低于 4,096；抽检 3 条的 `only_assistant_supervised` 与 `ends_with_im_end` 均为 true；`template_hash = 812ceb543d487a2a05dacb37968254f156c8814ce138fa1b608c94a95099982e`，与配置里的值一致（换机器未变）。
 
 ## 4. 训练
 
@@ -131,7 +137,7 @@ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -l 5 > outputs/
 | `ms-swift sft`（CPU、LoRA r=8、1 轮、max_length 256） | 跑通，产出 `v0-<时间戳>/checkpoint-2/adapter_model.safetensors`、`logging.jsonl`、`trainer_state.json` |
 | `ledger` | 数出可训练参数 4,399,104、总参数 498,431,872（0.88%），有效 token 按 label 掩码统计，`--adapter` 自动定位到 best 检查点 |
 
-冒烟只用了 CPU（本机沙箱里看不到 `/dev/nvidia*`），真实训练需在带 GPU 的终端跑上面的命令。上述 `outputs/` 与 `checkpoints/` 产物都已删除，不入库。
+冒烟只用了 CPU（本机沙箱里看不到 `/dev/nvidia*`），真实训练需在带 GPU 的终端跑上面的命令。`torch_dtype: bfloat16` 在无 GPU 时报 `Your setup doesn't support bf16/gpu`，所以正式训练必须在有 CUDA 的环境执行；改成 float32 在 CPU 训会改动冻结配置，不作为主结果。CPU 上 8 条 dev 推理耗时约 69 秒，可作兜底但很慢。上述 `outputs/` 与 `checkpoints/` 产物都已删除，不入库。
 
 ## 8. 结果与交接
 

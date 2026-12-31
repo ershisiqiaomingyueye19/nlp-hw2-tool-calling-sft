@@ -12,6 +12,7 @@ build/
 
 # 数据与产物（课程数据包不入库）
 data/student_package/
+作业二_学生发放包*/
 data/versions/
 outputs/
 checkpoints/
