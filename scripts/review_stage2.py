@@ -33,7 +33,6 @@ from tool_sft.eval.matcher import AliasTable
 from tool_sft.eval.parser import parse_prediction
 from tool_sft.eval.scorer import score_dataset
 from tool_sft.inference.generate import build_prompt, load_predictions
-from tool_sft.schemas import ERROR_TYPES
 
 DEFAULT_CASE_TYPES = ("format", "wrong_invocation", "tool", "count", "param")
 MANUAL_VERDICTS = ("标签冲突", "数据未覆盖", "训练不足")
@@ -129,6 +128,57 @@ def hypothesize(matches: list[dict[str, Any]]) -> str:
     return "训练不足"
 
 
+def schema_profile(train_path: Path, items: list[Any]) -> dict[str, Any]:
+    """训练集与诊断集的工具定义写法对比。
+
+    阶段二实测：训练集 2,000 条的工具 parameters 是平铺参数字典
+    （`{"ticker": {"type": "str", ...}}`），诊断集是 JSON Schema 包装
+    （`{"type": "dict", "properties": {...}, "required": [...]}`）。这个错配会直接
+    影响模型填参数的方式，必须单独量化，供阶段三提假设。
+    """
+    train_tools: list[dict[str, Any]] = []
+    for row in read_jsonl(train_path):
+        _system, tools, _query, _target = sample_parts(row)
+        train_tools.extend(tools)
+
+    def profile(tools: list[dict[str, Any]]) -> dict[str, Any]:
+        schema_style = 0
+        flat_style = 0
+        param_types: Counter[str] = Counter()
+        with_properties = 0
+        for tool in tools:
+            params = tool.get("parameters") or {}
+            if isinstance(params, dict) and "properties" in params:
+                with_properties += 1
+            if isinstance(params, dict) and params.get("type") in ("dict", "object") and "properties" in params:
+                schema_style += 1
+            else:
+                flat_style += 1
+            for spec in (params.get("properties") or params).values():
+                if isinstance(spec, dict) and isinstance(spec.get("type"), str):
+                    param_types[spec["type"]] += 1
+        return {
+            "tools": len(tools),
+            "json_schema_style": schema_style,
+            "flat_param_map_style": flat_style,
+            "has_properties_key": with_properties,
+            "param_type_names": dict(param_types.most_common(8)),
+        }
+
+    dev_tools = [tool for item in items for tool in item.tools]
+    train_names = {str(t.get("name", "")).split(".")[-1].casefold() for t in train_tools}
+    dev_names = {str(t.get("name", "")).split(".")[-1].casefold() for t in dev_tools}
+    return {
+        "train": profile(train_tools),
+        "dev": profile(dev_tools),
+        "tool_name_overlap": {
+            "train_short_names": len(train_names),
+            "dev_short_names": len(dev_names),
+            "shared": len(train_names & dev_names),
+        },
+    }
+
+
 def select_cases(
     errors: list[dict[str, Any]], requested: list[str] | None, per_type: int = 2
 ) -> list[dict[str, Any]]:
@@ -154,6 +204,7 @@ def main() -> None:
     parser.add_argument("--cases", nargs="*", help="指定错例 id；缺省时按五类各取 2 条")
     parser.add_argument("--per-type", type=int, default=2)
     parser.add_argument("--top", type=int, default=3, help="每条错例返回的同构训练样本数")
+    parser.add_argument("--verdicts", default="", help="人工判定 JSON：{sample_id: 标签冲突|数据未覆盖|训练不足}")
     args = parser.parse_args()
 
     config = load_config("configs/stage2_lora.yaml")
@@ -214,16 +265,26 @@ def main() -> None:
 
     canon = AliasTable().canonical
     selected = select_cases(records, args.cases, args.per_type)
+    verdicts: dict[str, str] = {}
+    if args.verdicts:
+        verdicts = json.loads(Path(args.verdicts).read_text(encoding="utf-8"))
+        unknown = [key for key in verdicts if key not in {row["sample_id"] for row in selected}]
+        bad = [key for key, value in verdicts.items() if value not in MANUAL_VERDICTS]
+        if unknown or bad:
+            raise ValueError(f"人工判定文件有问题：未知 id {unknown}，非法标签 {bad}")
     for row in selected:
         row["isomorphic_train_samples"] = find_isomorphic_train_samples(row, train_index, canon, args.top)
         row["hypothesis"] = hypothesize(row["isomorphic_train_samples"])
+        row["manual_verdict"] = verdicts.get(row["sample_id"], "")
     write_jsonl(report / "cases.jsonl", selected)
 
     lines = [
         "# 阶段二诊断集错例与训练集回查",
         "",
-        f"候选错例来自剔除 quick100 后的 {len(formal)} 题；下表给出每条错例的同构训练样本与原因假设，"
-        "最终归因以人工复核为准。",
+        (
+            f"候选错例来自剔除 quick100 后的 {len(formal)} 题；下表给出每条错例的同构训练样本与原因假设，"
+            "最终归因以人工复核为准。"
+        ),
         "",
         "| 错例 | 题型 | 错误类别 | 假设 | 同构训练样本 |",
         "|---|---|---|---|---|",
@@ -241,7 +302,8 @@ def main() -> None:
             "",
             "提问：" + row["query"].replace("\n", " ")[:300],
             "",
-            f"判分依据 `{row['detail']}`，停止原因 `{row['finish_reason']}`，假设：**{row['hypothesis']}**。",
+            f"判分依据 `{row['detail']}`，停止原因 `{row['finish_reason']}`，假设：**{row['hypothesis']}**"
+            + (f"，人工判定：**{row['manual_verdict']}**。" if row["manual_verdict"] else "。"),
             "",
             "参考调用",
             "",
@@ -262,10 +324,12 @@ def main() -> None:
             lines += ["训练集里没有候选工具数与调用数都相同、且工具名有交集的样本。", ""]
         for match in row["isomorphic_train_samples"]:
             lines += [
-                f"- `{match['sample_id']}` 相似度 {match['similarity']}，工具名重合 {match['name_overlap_percent']}%，"
-                f"候选 {match['train_tools']} / 调用 {match['train_calls']}，"
-                f"同 query：{'是' if match['identical_query'] else '否'}，"
-                f"标签冲突：{'是' if match['label_conflict'] else '否'}",
+                (
+                    f"- `{match['sample_id']}` 相似度 {match['similarity']}，工具名重合 {match['name_overlap_percent']}%，"
+                    f"候选 {match['train_tools']} / 调用 {match['train_calls']}，"
+                    f"同 query：{'是' if match['identical_query'] else '否'}，"
+                    f"标签冲突：{'是' if match['label_conflict'] else '否'}"
+                ),
                 f"  - 训练提问：{match['train_query']}",
                 f"  - 训练目标：`{json.dumps(match['train_target'], ensure_ascii=False)}`",
             ]
@@ -284,7 +348,9 @@ def main() -> None:
         "case_types": dict(Counter(row["error_type"] for row in selected)),
         "hypotheses": dict(Counter(row["hypothesis"] for row in selected)),
         "manual_verdict_options": list(MANUAL_VERDICTS),
-        "verdicts_reviewed": False,
+        "manual_verdicts": {row["sample_id"]: row["manual_verdict"] for row in selected if row["manual_verdict"]},
+        "verdicts_reviewed": all(row["manual_verdict"] for row in selected),
+        "schema_profile": schema_profile(Path(args.dataset), items),
         "dataset": str(args.dataset),
         "pred": str(args.pred),
         "adapter": meta.get("adapter"),

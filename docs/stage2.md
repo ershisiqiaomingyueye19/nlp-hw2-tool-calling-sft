@@ -168,9 +168,83 @@ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -l 5 > outputs/
 
 `load_best_model_at_end` 选到 **`checkpoint-250`（第 2 轮末，eval_loss 0.2979）**，第 3 轮略升 0.0019，说明 3 轮已接近这个数据规模的上限——这就是后面“数据不足”这一判断的训练侧证据。阶段二 dev 推理一律用这个 best 检查点（`--adapter checkpoints/stage2` 自动定位到它）。
 
-## 9. 结果与交接
+## 9. 阶段二诊断集结果
 
-三阶段结果表在本节填写：阶段二 dev 的总体/分类准确率与五类错误计数，以及 10 条错例的回查结论。
+推理用 `--adapter checkpoints/stage2`（自动落到 best `checkpoint-250`），`guided` 提示、贪心、batch 8、512 新 token，与阶段一逐字相同；`pred_stage2_dev.meta.json` 里记了 `adapter`、`prompt_hash`、`template_hash`、`config_fingerprint=fd7b2c439da6`。500 题全跑（`--split dev` 不剔除 quick100 的预测只作核对），**正式分母 400 题**（剔除 quick100 的一百题）。
+
+| 题型 | 阶段二 | 阶段一 Base | 变化 |
+|---|---|---|---|
+| Simple | 63/140（45.00%） | 65/140（46.43%） | −2 |
+| Multiple | **40/60（66.67%）** | 5/60（8.33%） | **+35** |
+| Parallel | 13/60（21.67%） | 35/60（58.33%） | **−22** |
+| Parallel Multiple | 9/60（15.00%） | 8/60（13.33%） | +1 |
+| Irrelevance | 0/80（0.00%） | 0/80（0.00%） | 0 |
+| **合计** | **125/400（31.25%）** | 113/400（28.25%） | **+12（+3.0 个百分点）** |
+
+五类错误计数（400 题，每题一个主类）：
+
+| | format | wrong_invocation | tool | count | param | correct |
+|---|---|---|---|---|---|---|
+| 阶段二 | 115（28.75%） | 53（全为过调用） | 6 | 15 | 86 | 125 |
+| 阶段一 Base | 111（27.75%） | 30 | 55 | 25 | 66 | 113 |
+
+### 9.1 三个可直接写进报告的结论
+
+**（1）SFT 治好了“以 `{` 开头”的格式病，但格式失败率几乎没动（27.75% → 28.75%）——因为换成了另一种病。**
+阶段一 Base 的 111 个格式失败里有 85 题是输出单个对象没包在数组里；阶段二这 85 题基本治好了，但 115 个格式失败里 **109 个**（94.8%）是同一处新写法问题（见下）。
+
+**（2）“`arguments` 写成 JSON Schema 包装”是阶段二最大的单一失败模式：197 题（49.25%）命中，且 197 题全部判错。**
+模型会输出
+
+```json
+[{"name":"calculate_triangle_area","arguments":{"type":"dict","properties":{"base":10,"height":5,"unit":"units"}}}]
+```
+
+而不是 `{"arguments":{"base":10,"height":5,"unit":"units"}}`。答案值其实都对，但多了一层包装、多一个右花括号，于是数组永远不闭合，模型会一路续写到 512 token 上限（本轮 400 题里 139 题以 `length` 停止）。这 197 题的错误类别分布是：format 109、param 56、wrong_invocation 24、tool 4、count 4。
+
+**根因在数据，不在训练**：`scripts/review_stage2.py` 的 `schema_profile` 把两侧写法量化得很清楚——
+
+| | 工具定义条数 | `parameters` 写法 | 出现的类型名 |
+|---|---|---|---|
+| 阶段二训练集 | 5,612 | **全部平铺参数字典**（`{"ticker": {"type": "str", ...}}`），0 条带 `properties` | `str` / `int` / `List[float]` / `bool, optional` … |
+| 诊断集 dev | 787 | **全部 JSON Schema 包装**（`{"type": "dict", "properties": {...}, "required": [...]}`），787 条带 `properties` | `string` / `integer` / `array` / `boolean` … |
+
+训练语料（xLAM）与评测题（BFCL）工具定义的写法**完全不相交**，模型只学过平铺写法，见到 `properties` 就把整段 schema 抄进 `arguments`。
+
+**（3）选工具能力大幅提升，但拒答能力彻底为零、并行场景退化。**
+
+- Multiple 从 5/60 涨到 **40/60**，`tool` 错误从 55 降到 **6**——SFT 让模型真的按工具描述挑工具，尽管训练集的工具短名与 dev 只重合 **22/458**（4.8%）。
+- Irrelevance **0/80**（53 题过调用 + 27 题格式失败）：训练集 2,000 条里 **0 条**空调用目标，模型没学过“无工具可用就不调”，见无解请求一律硬调。
+- Parallel 从 35/60 退到 13/60，`parallel_34`、`parallel_104` 这类“同一工具要调多次”的题被合并成一次调用；训练集里同名工具重复调用的样本只有 401/2,000，且工具域和 dev 不重合。
+
+### 9.2 10 条错例回查（`outputs/handoff_stage2/`）
+
+`scripts/review_stage2.py` 默认按五类各取 2 条，`cases.jsonl` / `cases.md` 里有每条错例的原文、判分依据和同构训练样本检索；人工判定写在 `verdicts.json`，`verification.json` 记录 `verdicts_reviewed: true`。
+
+| 错例 | 类别 | 现象 | 回查结论 |
+|---|---|---|---|
+| `simple_36`、`simple_54` | format | `arguments` 写成 schema 包装 → 数组不闭合，续写到 512 token | 数据未覆盖（写法错配） |
+| `simple_0`、`simple_25` | param | 同样带包装，值其实对 | 数据未覆盖（写法错配） |
+| `parallel_104` | count | 带包装且只调一次 | 数据未覆盖 |
+| `multiple_71` | tool | 选错工具且带包装 | 数据未覆盖 |
+| `parallel_multiple_67` | tool | 名字写成 `math_roots.cubic`，参考是 `math.roots.cubic` | 数据未覆盖（命名空间写法） |
+| `irrelevance_0`、`irrelevance_5` | wrong_invocation | 参考是 `[]`，模型照常调用 | 数据未覆盖（无空调用样本） |
+| `parallel_34` | count | 该调两次只调一次 | **训练不足**（有并行样本，但该工具域没覆盖） |
+
+10 条里有 9 条判“数据未覆盖”、1 条“训练不足”，**没有一条是标签冲突**：训练集 2,000 条的 query 与 dev 无重合（甲在阶段一已核），所以 `identical_query` 全为 false，`label_conflict` 全为 false。
+
+### 9.3 交接给丙（阶段三假设与依据）
+
+| 假设 | 依据（可回查） | 操作建议 | 预期指标 |
+|---|---|---|---|
+| **H5（新增，优先级最高）** 工具定义写法错配：训练是平铺参数字典，评测是 JSON Schema 包装 | 训练 5,612/5,612 平铺、dev 787/787 带 `properties`；197/197 带包装的题全错，占格式失败的 94.8% | 把训练样本 **user 段里的 `parameters` 改写成评测风格**（`{"type":"dict","properties":{...},"required":[...]}`，类型名换成 `string/integer/array/boolean`），**assistant 目标不动**；或两种写法各半混合 | 格式失败率 28.75% → 预期显著下降；param 错（86 题中 56 题带包装）同步下降 |
+| **H1（原方案，成立）** 缺“无工具可用”样本 | 训练 0 条空调用；Irrelevance 0/80，53 题过调用 | 删唯一正确工具、标签置 `[]`，12%（约 263 条） | Irrelevance 分项上升 |
+| **H2（原方案，成立）** 命名空间写法 | 训练 0% 带前缀，dev 52.4%；`parallel_multiple_67` 出现 `math_roots.cubic` vs `math.roots.cubic` | 用 dev 真实前缀集合按 0.5 概率加前缀，同步改目标 | tool 错进一步下降（现已只剩 6 题） |
+| **H3（原方案，注意）** 并行/多工具 | Parallel 35/60 → 13/60，`parallel_34/104` 被合并；同名工具重复调用样本 401/2,000 但工具域不重合 | 按候选工具数 × 调用数补样时，**优先补“同一工具多次调用且参数不同”的样本** | count 错（15 题）下降，Parallel 题型回升 |
+
+建议丙先做 H5（改动最小、预期收益最大），再做 H1，H2/H3 视时间；每改一条都要用 `schema_profile` 复核改写后的写法分布。
+
+## 10. 结果与交接
 
 交接给丙的材料：
 
