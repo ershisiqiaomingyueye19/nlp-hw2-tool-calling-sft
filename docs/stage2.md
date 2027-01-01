@@ -324,7 +324,13 @@ export HF_HOME="$PWD/.cache/hf" TOOL_SFT_DATA_DIR="$PWD/作业二_学生发放�
    ```bash
    python -m tool_sft.cli infer --config configs/stage2_lora.yaml --split dev \
      --adapter checkpoints/stage2 --out outputs/pred_stage2_dev_gpu.jsonl
+   python -m tool_sft.cli evaluate --config configs/eval.yaml --split dev \
+     --pred outputs/pred_stage2_dev_gpu.jsonl --out outputs/metrics_stage2_dev_gpu.json
+   python scripts/compare_predictions.py --left outputs/pred_stage2_dev.jsonl \
+     --right outputs/pred_stage2_dev_gpu.jsonl \
+     --metrics-left outputs/metrics_stage2_dev.json --metrics-right outputs/metrics_stage2_dev_gpu.json
    ```
+   `compare_predictions.py` 先比对两份 sidecar 的 `prompt_hash`/`template_hash`/`config_fingerprint`/`adapter`（不一致直接报，因为口径不同时比对无意义），再给 `raw_output`、`parse_status`、`calls`、`finish_reason` 的逐题一致率，以及（给了 metrics 时）`correct` 与 `error_type` 的一致率；差异样例存 `outputs/compare_cpu_vs_gpu.differences.jsonl`。自比对与该脚本的逻辑已有单测覆盖。
 2. 把“数据侧成因 vs 本次处理偏离”的定性说明补进报告“局限”（结论：写法错配、0 条空调用、工具名重合 22/458 都来自发放包本身，Base 复跑 10 条里 0 条出现包装；本次处理引入的偏离只有显存预案改动、CPU 推理、preflight 未比对工具定义写法）。
 3. **统稿**：把 `甲_阶段一报告初稿.md`、`乙_阶段二报告初稿.md`、丙的阶段三草稿合成 6–8 页，按分工 §8.8 的页数分配与“分工表 / AI 使用说明”合并。
 4. **终评 test**：等丙的阶段三数据与方案冻结后，三个模型（Base、stage2、stage3）在 test 750 条各跑一次，乙只跑 stage2 那一份；`test` 只跑一次，`infer` 有硬断言阻止在 test 上做调试。

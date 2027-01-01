@@ -142,3 +142,83 @@ def test_swift_config_carries_gradient_checkpointing(tmp_path):
     assert set(payload) <= set(SWIFT_KEYS)
     # 默认关闭时也要显式写 false，避免落到框架默认值上
     assert "gradient_checkpointing" in payload
+
+
+def _load_compare_script():
+    import importlib.util
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("compare_predictions", repo / "scripts" / "compare_predictions.py")
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def _pred_file(tmp_path, name, rows):
+    from tool_sft.data.io import write_jsonl
+
+    path = tmp_path / f"{name}.jsonl"
+    write_jsonl(path, rows)
+    path.with_suffix(".meta.json").write_text(
+        json.dumps(
+            {
+                "prompt_mode": "guided",
+                "prompt_hash": "p",
+                "template_hash": "t",
+                "config_fingerprint": "c",
+                "adapter": "checkpoints/stage2",
+                "split": "dev",
+                "count": len(rows),
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _pred(sample_id, raw, finish="array", status="ok", calls=None):
+    return {
+        "sample_id": sample_id,
+        "raw_output": raw,
+        "parse_status": status,
+        "calls": calls or [],
+        "error": "",
+        "prompt": "",
+        "finish_reason": finish,
+        "generated_tokens": 5,
+    }
+
+
+def test_compare_predictions_reports_identical_and_differing(tmp_path):
+    compare = _load_compare_script()
+    rows = [_pred("simple_0", "[]"), _pred("simple_1", '[{"name":"f","arguments":{}}]', calls=[{"name": "f", "arguments": {}}])]
+    left = _pred_file(tmp_path, "left", rows)
+    right = _pred_file(tmp_path, "right", rows)
+    same = compare._compare(left, right, 10)
+    assert same["raw_output_agreement"] == 1.0
+    assert same["differing_raw_output_count"] == 0
+    assert same["meta_mismatch"] == {}
+
+    changed = list(rows)
+    changed[1] = _pred("simple_1", "[{\"name\":\"g\",\"arguments\":{}}]", finish="length",
+                       calls=[{"name": "g", "arguments": {}}])
+    right2 = _pred_file(tmp_path, "right2", changed)
+    diff = compare._compare(left, right2, 10)
+    assert diff["differing_raw_output_count"] == 1
+    assert diff["differing_raw_output"] == ["simple_1"]
+    assert diff["calls_agreement"] == 0.5
+    assert diff["finish_reason_agreement"] == 0.5
+    assert diff["examples"][0]["sample_id"] == "simple_1"
+
+
+def test_compare_predictions_flags_meta_mismatch(tmp_path):
+    compare = _load_compare_script()
+    rows = [_pred("simple_0", "[]")]
+    left = _pred_file(tmp_path, "left", rows)
+    right = _pred_file(tmp_path, "right", rows)
+    meta = json.loads(right.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    meta["config_fingerprint"] = "other"
+    right.with_suffix(".meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    assert "config_fingerprint" in compare._compare(left, right, 10)["meta_mismatch"]
