@@ -217,7 +217,40 @@ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -l 5 > outputs/
 - Irrelevance **0/80**（53 题过调用 + 27 题格式失败）：训练集 2,000 条里 **0 条**空调用目标，模型没学过“无工具可用就不调”，见无解请求一律硬调。
 - Parallel 从 35/60 退到 13/60，`parallel_34`、`parallel_104` 这类“同一工具要调多次”的题被合并成一次调用；训练集里同名工具重复调用的样本只有 401/2,000，且工具域和 dev 不重合。
 
-### 9.2 10 条错例回查（`outputs/handoff_stage2/`）
+### 9.2 量化诊断：这个 31.25% 由什么构成
+
+`scripts/analyze_stage2_errors.py`（只读已落盘的预测与判分，不加载模型）把这些数字复算到 `outputs/analysis_stage2_dev.json`：
+
+| 诊断量 | 值 |
+|---|---|
+| 正式分母 | 400 题 |
+| 基线正确 | 125/400（31.25%） |
+| 可解析输出 | 285 题，**其中整题正确 43.9%** |
+| 被 `properties` 包装污染 | **197 题（49.25%）**，197 题判错（全错） |
+| 包装题占格式失败的比例 | 94.8% |
+| 包装题的错误构成 | format 109、param 56、wrong_invocation 24、tool 4、count 4 |
+| 只去掉一层包装、其余规则不变的重判 | 159/400（**39.75%**），param 错 86 → 52 |
+| 上限估算（坏输出里抠调用 + 去包装） | 194/400（**48.5%**），从格式失败里抠出 108 条 |
+
+第三、四行回答了“为什么 31.25% 不能直接当成能力读数”：可解析部分已经有 44% 整题正确；把一处写法错配去掉（第 7 行），分数就到 39.8%；连同坏输出一起修好（第 8 行，**估算**）约 48%。第 8 行会把原本被 format 掩盖的 count（15 → 53）和 wrong_invocation（53 → 79）暴露出来，所以只能当上限，不作为结果引用。
+
+另一个对照：用 Base（不加载 adapter）重跑这 10 条错例，**10 条里 0 条出现包装**（Base 的失败是“以 `{` 开头”或乱续写，其中 4 条其实答对）。包装是 SFT 把输出逼进 JSON 之后才系统出现的，属于分布错配，不是实现 bug。
+
+### 9.3 数据侧成因 vs 本次处理偏离（写“局限”时用）
+
+**来自发放包本身（不是我们的处理造成的）**：
+
+- 工具定义写法错配：原始 `train/initial_train.jsonl` 5,612 个工具定义 0 条带 `properties`、类型名是 `str`/`int`/`List[float]`；`benchmark/dev_questions.jsonl` 787/787 是 `{"type":"dict","properties":...}`、类型名是 `string`/`integer`/`array`；`extension_pool` 162,553 个定义里只有 19 条带 `properties`。管线一字节没改。
+- 训练集 0 条空调用目标（初始集 2,000 条、扩展池 57,758 条都是 0）→ Irrelevance 0/80。
+- 工具短名重合 22/458（4.8%）→ 无法靠记忆，只能靠描述泛化。
+
+**来自本次处理（要写进局限）**：
+
+- 为适配 8G 显存按预案改了 batch 2 × 累积 8、`max_length=2048`、开梯度检查点；有效批与学习率不变、2,000/2,000 重比 ms-swift 模板一致、无截断，但毕竟偏离最初设置，不能把差异全归给数据。
+- 阶段二 dev 推理在 CPU 上跑（bf16、`dtype=auto`），阶段一在 GPU 上跑；逐题一致率未核对（可选补跑）。
+- preflight 只查了编码与模板，没有比对 train/dev 的工具定义写法，所以这个写法错配是训完之后才发现的。
+
+### 9.4 10 条错例回查（`outputs/handoff_stage2/`）
 
 `scripts/review_stage2.py` 默认按五类各取 2 条，`cases.jsonl` / `cases.md` 里有每条错例的原文、判分依据和同构训练样本检索；人工判定写在 `verdicts.json`，`verification.json` 记录 `verdicts_reviewed: true`。
 
@@ -233,7 +266,7 @@ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -l 5 > outputs/
 
 10 条里有 9 条判“数据未覆盖”、1 条“训练不足”，**没有一条是标签冲突**：训练集 2,000 条的 query 与 dev 无重合（甲在阶段一已核），所以 `identical_query` 全为 false，`label_conflict` 全为 false。
 
-### 9.3 交接给丙（阶段三假设与依据）
+### 9.5 交接给丙（阶段三假设与依据）
 
 | 假设 | 依据（可回查） | 操作建议 | 预期指标 |
 |---|---|---|---|
