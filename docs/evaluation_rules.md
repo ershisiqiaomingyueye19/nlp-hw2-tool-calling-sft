@@ -37,8 +37,8 @@
 
 ## 3. 名称对齐
 
-1. 去掉命名空间前缀：`math.factorial` → `factorial`；
-2. 大小写无关；
+1. 同题内短名唯一时，允许 `math.factorial` 与 `factorial` 对齐；无论候选工具是否带前缀，虚构模块前缀均不予对齐。多个候选同后缀时必须区分完整名称。
+2. 工具名大小写无关；
 3. `configs/eval.yaml` 的 `aliases` 做额外映射（键为别名，值为规范名）。
 
 报告必须写明：
@@ -56,8 +56,8 @@
 ```
 
 - `[1, 2]` 是**可接受值集合**，不是要求传列表；
-- 保留 JSON 类型：`true` ≠ `1`，`"5"` ≠ `5`；int 与 float 可按 `numeric_tolerance` 比较（默认 0）；
-- 非必填且允许空串的参数可省略（`"" in accepted`）；
+- 保留 JSON 类型：`true` ≠ `1`，`"5"` ≠ `5`，嵌套列表与字典递归保留类型校验；字符串参数值区分大小写；int 与 float 可按 `numeric_tolerance` 比较（默认 0）；
+- 检查候选工具的 `parameters.required`。仅非必填且允许空串的参数可省略。
 - 多传参数视为不等价。
 
 ## 5. 多调用匹配
@@ -85,7 +85,7 @@
 - 每类 P/R 与混淆矩阵（扩展项）；
 - 多种子均值 ± 标准差（扩展项）。
 
-`quick100_ids.csv` 是诊断集内的调试抽样，正式统计要剔除；测试集只跑一次。
+`quick100_ids.csv` 是诊断集内的调试抽样，正式统计按组内约定剔除，共 400 题。500 题全量分数仅作核对，测试集只跑一次。
 
 `metrics_*.json` 里类别计数写在 `error_types`，总体块记录 `quick100_count` 与 `missing_predictions`：预测文件没覆盖全部分题时，缺题按 `format` 计入，`missing_predictions` 记录缺题数，防止把没跑完读成全错。
 

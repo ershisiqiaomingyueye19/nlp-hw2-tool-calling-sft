@@ -15,7 +15,7 @@ from ..schemas import ToolSample
 from .io import collect_real_prefixes, write_jsonl
 from .prompt import format_user_content
 
-# 兜底前缀；真实运行时优先用 namespaced_prefixes(data_dir) 从 dev/test 提取
+# 兜底前缀，仅从 dev 提取真实前缀
 DEFAULT_PREFIXES = ("math", "geometry", "finance", "restaurant", "kinematics", "weather", "stock")
 
 
@@ -271,24 +271,11 @@ def write_dataset(samples: list[ToolSample], path: str | Path, version: str, not
 
 
 def write_stage2(initial: list[ToolSample], out_dir: str | Path, max_call_count: int = 10) -> dict[str, Any]:
-    """阶段二：在初始集基础上剔除超过 max_call_count 的异常调用样本。
-
-    异常样本（如 52 次调用）在 max_length 下 assistant 目标会被截断，训练信号不完整，
-    因此阶段二也剔除，并在 manifest 记录剔除数量与原因，作为数据问题单列。
-    """
-    kept = [s for s in initial if len(s.target_calls) <= max_call_count]
-    dropped = [s.sample_id for s in initial if len(s.target_calls) > max_call_count]
-    notes = (
-        f"stage2 从 initial_train 剔除 {len(dropped)} 条调用数>{max_call_count} 的异常样本"
-        f"（assistant 目标在 max_length 下会被截断，训练信号不完整）"
-    )
-    manifest = write_dataset(kept, Path(out_dir) / "train.jsonl", "stage2", notes)
-    manifest["stage2_excluded"] = {
-        "count": len(dropped),
-        "max_call_count": max_call_count,
-        "sample_ids": dropped,
-        "reason": "call_count > max_call_count，assistant 目标会被 max_length 截断",
-    }
+    """调用次数只是审计信号，是否超长按实际编码判断。"""
+    notes = "保留全部初始样本，使用 preflight 核查实际 token 长度"
+    manifest = write_dataset(initial, Path(out_dir) / "train.jsonl", "stage2", notes)
+    manifest["high_call_ids"] = [s.sample_id for s in initial if len(s.target_calls) > max_call_count]
+    manifest["stage2_excluded"] = {"count": 0, "sample_ids": []}
     (Path(out_dir) / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -317,9 +304,15 @@ def build_stage3(
     namespaced_prefixes(data_dir) 让训练前缀贴近评测集真实分布。
     """
     rng = random.Random(seed)
-    # 阶段三与阶段二同样先剔除异常调用样本，保证两版起点一致。
-    initial = [s for s in initial if len(s.target_calls) <= max_call_count]
-    pool = [s for s in pool if len(s.target_calls) <= max_call_count]
+    # 两阶段共用完整初始集。只在扩展池筛选时应用调用次数上限并排除重合请求。
+    seen_queries = {" ".join(s.query.casefold().split()) for s in initial}
+    eligible = []
+    for sample in pool:
+        query = " ".join(sample.query.casefold().split())
+        if query not in seen_queries and len(sample.target_calls) <= max_call_count:
+            eligible.append(sample)
+            seen_queries.add(query)
+    pool = eligible
     selected_pool = select_pool_samples(pool, pool_count, seed=seed)
     sample_verifier = (
         (lambda s: llm_verify_negative(s, negative_llm)) if negative_llm is not None else None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -16,21 +17,48 @@ def normalize_name(name: str) -> str:
 class AliasTable:
     """维护“别名 → 规范名”。用于评测时把命名空间/缩写对齐。"""
 
-    def __init__(self, aliases: dict[str, str] | None = None) -> None:
+    def __init__(self, aliases: dict[str, str] | None = None, tools=()) -> None:
         self.aliases = {normalize_name(k): normalize_name(v) for k, v in (aliases or {}).items()}
+        self.names: dict[str, set[str]] = defaultdict(set)
+        self.required: dict[str, set[str]] = {}
+        for tool in tools:
+            name = tool["name"].casefold()
+            self.names[normalize_name(name)].add(name)
+            self.required[name] = set(tool.get("parameters", {}).get("required", []))
+
+    def for_tools(self, tools):
+        return AliasTable(self.aliases, tools)
 
     def canonical(self, name: str) -> str:
         base = normalize_name(name)
-        return self.aliases.get(base, base)
+        base = self.aliases.get(base, base)
+        choices = self.names.get(base, set())
+        if len(choices) == 1:
+            candidate = next(iter(choices))
+            # 允许合法全名或唯一短名，拒绝任意虚构模块前缀（候选无前缀时亦然）。
+            if "." in name and name.casefold() != candidate:
+                return name.casefold()
+            return candidate
+        if len(choices) > 1:
+            return name.casefold()
+        return base
 
 
 def _values_equal(pred: Any, candidate: Any, numeric_tolerance: float = 0.0) -> bool:
     if isinstance(pred, bool) or isinstance(candidate, bool):
         return pred is candidate
     if isinstance(pred, (int, float)) and isinstance(candidate, (int, float)):
-        return abs(float(pred) - float(candidate)) <= numeric_tolerance
+        return pred == candidate if numeric_tolerance == 0 else abs(pred - candidate) <= numeric_tolerance
     if type(pred) is not type(candidate):
         return False
+    if isinstance(pred, list):
+        return len(pred) == len(candidate) and all(
+            _values_equal(a, b, numeric_tolerance) for a, b in zip(pred, candidate)
+        )
+    if isinstance(pred, dict):
+        return pred.keys() == candidate.keys() and all(
+            _values_equal(pred[k], candidate[k], numeric_tolerance) for k in pred
+        )
     return pred == candidate
 
 
@@ -52,9 +80,10 @@ def call_matches(
         return False
     pred_args = pred_call.get("arguments") or {}
     gt_args = gt_call.get("arguments") or {}
+    required = aliases.required.get(aliases.canonical(gt_call["name"]), set())
     for key, accepted in gt_args.items():
         if key not in pred_args:
-            if isinstance(accepted, list) and "" in accepted:
+            if key not in required and isinstance(accepted, list) and "" in accepted:
                 continue  # 非必填且允许空串时可省略
             return False
         if not argument_matches(pred_args[key], accepted, numeric_tolerance):

@@ -30,6 +30,9 @@
 |---|---|
 | `sample_id` | 对应题目 |
 | `raw_output` | 原始输出，必须保留 |
+| `prompt` | 实际输入文本，包含完整工具定义、请求及生成起点 |
+| `finish_reason` | 完整数组早停、模型结束符或达到长度上限 |
+| `generated_tokens` | 单题实际生成 token 数，包含终止符，不含批内填充 |
 | `parse_status` | `ok` / `format_error` |
 | `calls` | 解析出的调用数组 |
 | `error` | 解析错误码 |
