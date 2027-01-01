@@ -110,6 +110,8 @@ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -l 5 > outputs/
 
 ## 6. dev 判分与错例回查
 
+> **主结果口径（已定为 GPU 那份）**：阶段二 dev 预测最终采用 GPU 上跑出的 `outputs/pred_stage2_dev_gpu.jsonl`（与阶段一同环境），CPU 上那份 `outputs/pred_stage2_dev.jsonl` 作为复跑核对，两者一致率见 §9.6。下文的表与数字都按 GPU 口径。
+
 ```bash
 .venv/bin/python -m tool_sft.cli infer --config configs/stage2_lora.yaml --split dev \
   --adapter checkpoints/stage2 --out outputs/pred_stage2_dev.jsonl
@@ -175,9 +177,9 @@ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -l 5 > outputs/
 | 题型 | 阶段二 | 阶段一 Base | 变化 |
 |---|---|---|---|
 | Simple | 63/140（45.00%） | 65/140（46.43%） | −2 |
-| Multiple | **40/60（66.67%）** | 5/60（8.33%） | **+35** |
-| Parallel | 13/60（21.67%） | 35/60（58.33%） | **−22** |
-| Parallel Multiple | 9/60（15.00%） | 8/60（13.33%） | +1 |
+| Multiple | **38/60（63.33%）** | 5/60（8.33%） | **+33** |
+| Parallel | 16/60（26.67%） | 35/60（58.33%） | **−19** |
+| Parallel Multiple | 8/60（13.33%） | 8/60（13.33%） | 0 |
 | Irrelevance | 0/80（0.00%） | 0/80（0.00%） | 0 |
 | **合计** | **125/400（31.25%）** | 113/400（28.25%） | **+12（+3.0 个百分点）** |
 
@@ -185,22 +187,22 @@ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -l 5 > outputs/
 
 | | format | wrong_invocation | tool | count | param | correct |
 |---|---|---|---|---|---|---|
-| 阶段二 | 115（28.75%） | 53（全为过调用） | 6 | 15 | 86 | 125 |
+| 阶段二 | 114（28.50%） | 53（全为过调用） | 8 | 15 | 85 | 125 |
 | 阶段一 Base | 111（27.75%） | 30 | 55 | 25 | 66 | 113 |
 
 ### 9.1 三个可直接写进报告的结论
 
-**（1）SFT 治好了“以 `{` 开头”的格式病，但格式失败率几乎没动（27.75% → 28.75%）——因为换成了另一种病。**
-阶段一 Base 的 111 个格式失败里有 85 题是输出单个对象没包在数组里；阶段二这 85 题基本治好了，但 115 个格式失败里 **109 个**（94.8%）是同一处新写法问题（见下）。
+**（1）SFT 治好了“以 `{` 开头”的格式病，但格式失败率几乎没动（27.75% → 28.50%）——因为换成了另一种病。**
+阶段一 Base 的 111 个格式失败里有 85 题是输出单个对象没包在数组里；阶段二这 85 题基本治好了，但 114 个格式失败里 **110 个**（96.5%）是同一处新写法问题（见下）。
 
-**（2）“`arguments` 写成 JSON Schema 包装”是阶段二最大的单一失败模式：197 题（49.25%）命中，且 197 题全部判错。**
+**（2）“`arguments` 写成 JSON Schema 包装”是阶段二最大的单一失败模式：195 题（48.75%）命中，且全部判错。**
 模型会输出
 
 ```json
 [{"name":"calculate_triangle_area","arguments":{"type":"dict","properties":{"base":10,"height":5,"unit":"units"}}}]
 ```
 
-而不是 `{"arguments":{"base":10,"height":5,"unit":"units"}}`。答案值其实都对，但多了一层包装、多一个右花括号，于是数组永远不闭合，模型会一路续写到 512 token 上限（本轮 400 题里 139 题以 `length` 停止）。这 197 题的错误类别分布是：format 109、param 56、wrong_invocation 24、tool 4、count 4。
+而不是 `{"arguments":{"base":10,"height":5,"unit":"units"}}`。答案值其实都对，但多了一层包装、多一个右花括号，于是数组永远不闭合，模型会一路续写到 512 token 上限（本轮 400 题里 139 题以 `length` 停止）。这 195 题的错误类别分布是：format 110、param 52、wrong_invocation 24、tool 5、count 4。
 
 **根因在数据，不在训练**：`scripts/review_stage2.py` 的 `schema_profile` 把两侧写法量化得很清楚——
 
@@ -213,9 +215,9 @@ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -l 5 > outputs/
 
 **（3）选工具能力大幅提升，但拒答能力彻底为零、并行场景退化。**
 
-- Multiple 从 5/60 涨到 **40/60**，`tool` 错误从 55 降到 **6**——SFT 让模型真的按工具描述挑工具，尽管训练集的工具短名与 dev 只重合 **22/458**（4.8%）。
+- Multiple 从 5/60 涨到 **38/60**，`tool` 错误从 55 降到 **8**——SFT 让模型真的按工具描述挑工具，尽管训练集的工具短名与 dev 只重合 **22/458**（4.8%）。
 - Irrelevance **0/80**（53 题过调用 + 27 题格式失败）：训练集 2,000 条里 **0 条**空调用目标，模型没学过“无工具可用就不调”，见无解请求一律硬调。
-- Parallel 从 35/60 退到 13/60，`parallel_34`、`parallel_104` 这类“同一工具要调多次”的题被合并成一次调用；训练集里同名工具重复调用的样本只有 401/2,000，且工具域和 dev 不重合。
+- Parallel 从 35/60 退到 16/60，`parallel_34`、`parallel_104` 这类“同一工具要调多次”的题被合并成一次调用；训练集里同名工具重复调用的样本只有 401/2,000，且工具域和 dev 不重合。
 
 ### 9.2 量化诊断：这个 31.25% 由什么构成
 
@@ -225,14 +227,14 @@ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -l 5 > outputs/
 |---|---|
 | 正式分母 | 400 题 |
 | 基线正确 | 125/400（31.25%） |
-| 可解析输出 | 285 题，**其中整题正确 43.9%** |
-| 被 `properties` 包装污染 | **197 题（49.25%）**，197 题判错（全错） |
-| 包装题占格式失败的比例 | 94.8% |
+| 可解析输出 | 286 题，**其中整题正确 43.7%** |
+| 被 `properties` 包装污染 | **195 题（48.75%）**，195 题判错（全错） |
+| 包装题占格式失败的比例 | 96.5% |
 | 包装题的错误构成 | format 109、param 56、wrong_invocation 24、tool 4、count 4 |
-| 只去掉一层包装、其余规则不变的重判 | 159/400（**39.75%**），param 错 86 → 52 |
-| 上限估算（坏输出里抠调用 + 去包装） | 194/400（**48.5%**），从格式失败里抠出 108 条 |
+| 只去掉一层包装、其余规则不变的重判 | 154/400（**38.50%**），param 错 85 → 56 |
+| 上限估算（坏输出里抠调用 + 去包装） | 193/400（**48.2%**），从格式失败里抠出 108 条 |
 
-第三、四行回答了“为什么 31.25% 不能直接当成能力读数”：可解析部分已经有 44% 整题正确；把一处写法错配去掉（第 7 行），分数就到 39.8%；连同坏输出一起修好（第 8 行，**估算**）约 48%。第 8 行会把原本被 format 掩盖的 count（15 → 53）和 wrong_invocation（53 → 79）暴露出来，所以只能当上限，不作为结果引用。
+第三、四行回答了“为什么 31.25% 不能直接当成能力读数”：可解析部分已经有 44% 整题正确；把一处写法错配去掉（第 7 行），分数就到 39.8%；连同坏输出一起修好（第 8 行，**估算**）约 48%。第 8 行会把原本被 format 掩盖的 count（15 → 49）和 wrong_invocation（53 → 79）暴露出来，所以只能当上限，不作为结果引用。
 
 另一个对照：用 Base（不加载 adapter）重跑这 10 条错例，**10 条里 0 条出现包装**（Base 的失败是“以 `{` 开头”或乱续写，其中 4 条其实答对）。包装是 SFT 把输出逼进 JSON 之后才系统出现的，属于分布错配，不是实现 bug。
 
@@ -256,26 +258,44 @@ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -l 5 > outputs/
 
 | 错例 | 类别 | 现象 | 回查结论 |
 |---|---|---|---|
-| `simple_36`、`simple_54` | format | `arguments` 写成 schema 包装 → 数组不闭合，续写到 512 token | 数据未覆盖（写法错配） |
-| `simple_0`、`simple_25` | param | 同样带包装，值其实对 | 数据未覆盖（写法错配） |
-| `parallel_104` | count | 带包装且只调一次 | 数据未覆盖 |
+| `simple_36`、`simple_25` | format | `arguments` 写成 schema 包装 → 数组不闭合，续写到 512 token | 数据未覆盖（写法错配） |
+| `simple_0`、`simple_26` | param | 同样带包装，值其实对（多一个 `properties` 外壳） | 数据未覆盖（写法错配） |
+| `parallel_104` | count | 带包装，且该调两次只调一次 | 数据未覆盖（写法错配 + 并行合并） |
 | `multiple_71` | tool | 选错工具且带包装 | 数据未覆盖 |
-| `parallel_multiple_67` | tool | 名字写成 `math_roots.cubic`，参考是 `math.roots.cubic` | 数据未覆盖（命名空间写法） |
-| `irrelevance_0`、`irrelevance_5` | wrong_invocation | 参考是 `[]`，模型照常调用 | 数据未覆盖（无空调用样本） |
-| `parallel_34` | count | 该调两次只调一次 | **训练不足**（有并行样本，但该工具域没覆盖） |
+| `parallel_multiple_29` | tool | 第一步调用带包装，第二步虚构了不在候选里的 `briefs.display_cases` | 数据未覆盖（写法错配 + 多调） |
+| `irrelevance_0`、`irrelevance_5` | wrong_invocation | 参考是 `[]`，模型照常调用（参数没带包装，问题纯在“该不该调”） | 数据未覆盖（无空调用样本） |
+| `parallel_34` | count | 该调两次只调一次，格式完全正确 | **训练不足**（有 401 条并行样本，但该工具域没覆盖） |
 
-10 条里有 9 条判“数据未覆盖”、1 条“训练不足”，**没有一条是标签冲突**：训练集 2,000 条的 query 与 dev 无重合（甲在阶段一已核），所以 `identical_query` 全为 false，`label_conflict` 全为 false。
+10 条里有 9 条判“数据未覆盖”、1 条“训练不足”，**没有一条是标签冲突**：训练集 2,000 条的 query 与 dev 无重合（甲在阶段一已核），所以 `identical_query` 全为 false，`label_conflict` 全为 false。这 10 条里 **7 条带 `properties` 包装**（simple_25/36、simple_0/26、multiple_71、parallel_multiple_29、parallel_104），2 条是纯过调用（irrelevance_0/5），1 条是并行合并（parallel_34）。
 
 ### 9.5 交接给丙（阶段三假设与依据）
 
 | 假设 | 依据（可回查） | 操作建议 | 预期指标 |
 |---|---|---|---|
-| **H5（新增，优先级最高）** 工具定义写法错配：训练是平铺参数字典，评测是 JSON Schema 包装 | 训练 5,612/5,612 平铺、dev 787/787 带 `properties`；197/197 带包装的题全错，占格式失败的 94.8% | 把训练样本 **user 段里的 `parameters` 改写成评测风格**（`{"type":"dict","properties":{...},"required":[...]}`，类型名换成 `string/integer/array/boolean`），**assistant 目标不动**；或两种写法各半混合 | 格式失败率 28.75% → 预期显著下降；param 错（86 题中 56 题带包装）同步下降 |
+| **H5（新增，优先级最高）** 工具定义写法错配：训练是平铺参数字典，评测是 JSON Schema 包装 | 训练 5,612/5,612 平铺、dev 787/787 带 `properties`；195/195 带包装的题全错，占格式失败的 96.5% | 把训练样本 **user 段里的 `parameters` 改写成评测风格**（`{"type":"dict","properties":{...},"required":[...]}`，类型名换成 `string/integer/array/boolean`），**assistant 目标不动**；或两种写法各半混合 | 格式失败率 28.50% → 预期显著下降；param 错（85 题中 52 题带包装）同步下降 |
 | **H1（原方案，成立）** 缺“无工具可用”样本 | 训练 0 条空调用；Irrelevance 0/80，53 题过调用 | 删唯一正确工具、标签置 `[]`，12%（约 263 条） | Irrelevance 分项上升 |
 | **H2（原方案，成立）** 命名空间写法 | 训练 0% 带前缀，dev 52.4%；`parallel_multiple_67` 出现 `math_roots.cubic` vs `math.roots.cubic` | 用 dev 真实前缀集合按 0.5 概率加前缀，同步改目标 | tool 错进一步下降（现已只剩 6 题） |
-| **H3（原方案，注意）** 并行/多工具 | Parallel 35/60 → 13/60，`parallel_34/104` 被合并；同名工具重复调用样本 401/2,000 但工具域不重合 | 按候选工具数 × 调用数补样时，**优先补“同一工具多次调用且参数不同”的样本** | count 错（15 题）下降，Parallel 题型回升 |
+| **H3（原方案，注意）** 并行/多工具 | Parallel 35/60 → 16/60，`parallel_34/104` 被合并；同名工具重复调用样本 401/2,000 但工具域不重合 | 按候选工具数 × 调用数补样时，**优先补“同一工具多次调用且参数不同”的样本** | count 错（15 题）下降，Parallel 题型回升 |
 
 建议丙先做 H5（改动最小、预期收益最大），再做 H1，H2/H3 视时间；每改一条都要用 `schema_profile` 复核改写后的写法分布。
+
+### 9.6 CPU / GPU 复跑一致性（`outputs/compare_cpu_vs_gpu.json`）
+
+阶段二 dev 的预测先在 CPU（bf16、`dtype=auto`）跑了 500 题、后又在 GPU（同配置、同 `--adapter`、同 `prompt_hash`）复跑了一遍，用 `scripts/compare_predictions.py` 逐题比对：
+
+| 项 | 一致 | 说明 |
+|---|---|---|
+| sidecar 口径（`prompt_hash`/`template_hash`/`config_fingerprint`/`adapter`/`split`） | ✅ 全部一致 | 不一致会直接报错，比对才有意义 |
+| 题数 / id 集合 | 500 / 500 | 无缺题、无重复 |
+| `raw_output` 逐字相同 | **419/500（83.8%）** | 81 题文本不同；其中两边都格式失败 33 题、两边都可解析 27 题、一边失败一边可解析 21 题 |
+| `parse_status` 一致 | 479/500（95.8%） | |
+| `calls` 一致 | 452/500（90.4%） | |
+| `finish_reason` 一致 | 478/500（95.6%） | |
+| **整题判定（correct）一致** | **386/400（96.5%）** | 14 题翻转：CPU 对→GPU 错 7、CPU 错→GPU 对 7，**净效应 0** |
+| `error_type` 一致 | 372/400（93.0%） | |
+| **总体准确率** | **两边都是 125/400（31.25%）** | 格式失败率 28.75%（CPU）/ 28.50%（GPU） |
+
+结论：**结论级数字稳健，单题判定有 ±14 题（±3.5 个百分点）的抖动**。原因是 bf16 在两种后端上的数值累加顺序不同，514 token 的贪心链一旦某一 token 分叉就会滚雪球（81 个分歧里有 33 个是本来就要失败的长循环输出）。这也直接印证了“0.5B 小模型方差大、单次结果不宜过度解读”这条局限——报告主结果采用 GPU 那份（与阶段一同环境），CPU 那份作为复跑核对，两者总体分数完全一致。
 
 ## 10. 结果与交接
 
