@@ -121,8 +121,9 @@ def main() -> None:
     if payload["examples"]:
         diff_file = out.with_suffix(".differences.jsonl")
         with open(diff_file, "w", encoding="utf-8") as handle:
-            for row in payload["examples"]:
-                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            handle.writelines(
+                json.dumps(row, ensure_ascii=False) + "\n" for row in payload["examples"]
+            )
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
